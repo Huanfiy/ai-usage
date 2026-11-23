@@ -54,7 +54,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 **看板暴露**：默认绑回环 `127.0.0.1:3847`。绑非回环须设 `ui_token`，或加 `--behind-proxy`。
 
-**费用**：查询时用构建期嵌入的 LiteLLM 价目快照（MIT）。快照随代码入库，`./run.sh build musl` 发版前自动刷新（也可单独 `./run.sh pricing`），看板运行不依赖外网。发版间隙要更新价目：设置页「更新价目表」或 `ai-usage-dash pricing update` 从上游拉取；看板主机不能访问外网时，在别处下载价目 JSON 后用设置页「导入文件」或 `ai-usage-dash pricing import <file>` 导入。设置页两种方式都即时热替换、不必重启。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。细节见 [docs/design/architecture.md](docs/design/architecture.md)。
+**费用**：查询时用构建期嵌入的 LiteLLM 价目快照（MIT）。快照随代码入库，`./run.sh build musl` 发版前自动刷新（也可单独 `./run.sh pricing`），看板运行不依赖外网。设置页点击「更新价目表」，由当前浏览器下载并上传到看板，看板主机无需访问外网。浏览器也不能访问上游时，可用「导入文件」上传已有的价目 JSON。两种方式都立即生效，无需重启。命令行仍可用 `ai-usage-dash pricing update` 从运行命令的主机下载，或用 `ai-usage-dash pricing import <file>` 导入文件。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。细节见 [docs/design/architecture.md](docs/design/architecture.md)。
 
 **多机**：看板部署到一台机器，各宿主机 agent 向外推送。同一采集端可同时向多个看板地址上报。
 

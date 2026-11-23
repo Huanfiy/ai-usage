@@ -143,6 +143,47 @@ async function get<T>(path: string): Promise<T> {
   return r.json() as Promise<T>
 }
 
+// 和构建快照使用相同的上游与镜像；只有用户点击更新时才访问它们。
+const pricingSources = [
+  'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json',
+  'https://cdn.jsdelivr.net/gh/BerriAI/litellm@main/model_prices_and_context_window.json',
+]
+
+async function downloadPricing(): Promise<string> {
+  const errors: string[] = []
+  for (const url of pricingSources) {
+    try {
+      const r = await fetch(url, {
+        credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      const text = await r.text()
+      JSON.parse(text) // 网络门户有时会返回 HTTP 200 和 HTML；此时改试镜像。
+      return text
+    } catch (e) {
+      errors.push(`${new URL(url).hostname}: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  throw new Error(`当前浏览器未能下载价目表，可用「导入文件」上传已下载的 JSON。${errors.join('；')}`)
+}
+
+async function importPricing(text: string): Promise<PricingStatus & { imported: number }> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  let payload: BodyInit = text
+  // 原始价目 JSON 较大；看板支持 gzip，压缩后更容易通过反向代理的上传限制。
+  if (typeof CompressionStream !== 'undefined') {
+    const stream = new Blob([text]).stream().pipeThrough(new CompressionStream('gzip'))
+    payload = await new Response(stream).blob()
+    headers['Content-Encoding'] = 'gzip'
+  }
+  const r = await fetch('/v1/pricing/import', { method: 'POST', headers, body: payload })
+  const body = await r.json().catch(() => null)
+  if (!r.ok) throw new Error(body?.error || `上传价目表失败（HTTP ${r.status}）`)
+  if (typeof body?.imported !== 'number') throw new Error('看板未返回价目表导入结果')
+  return body
+}
+
 export const api = {
   health: () => get<{ ok: boolean; version: string }>('/v1/health'),
   summary: (q: Query) => get<Summary>('/v1/summary' + qs(q)),
@@ -168,22 +209,8 @@ export const api = {
   },
   filters: (q: Query) => get<{ sources: string[]; models: string[]; projects: string[] }>('/v1/filters' + qs(q)),
   pricing: () => get<PricingStatus>('/v1/pricing'),
-  updatePricing: async () => {
-    const r = await fetch('/v1/pricing/update', { method: 'POST' })
-    const body = await r.json().catch(() => ({}))
-    if (!r.ok) throw new Error(body.error || `/v1/pricing/update ${r.status}`)
-    return body as PricingStatus & { fetched: number }
-  },
-  importPricing: async (text: string) => {
-    const r = await fetch('/v1/pricing/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: text,
-    })
-    const body = await r.json().catch(() => ({}))
-    if (!r.ok) throw new Error(body.error || `/v1/pricing/import ${r.status}`)
-    return body as PricingStatus & { imported: number }
-  },
+  updatePricing: async () => importPricing(await downloadPricing()),
+  importPricing,
   tokens: () =>
     get<{
       items: Array<{

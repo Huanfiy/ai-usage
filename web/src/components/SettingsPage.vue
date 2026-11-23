@@ -60,7 +60,7 @@ async function updatePricing() {
   try {
     const r = await api.updatePricing()
     pricing.value = r
-    pricingMsg.value = `已拉取 ${r.fetched} 条模型报价，费用已按新价目重算`
+    pricingMsg.value = `已从本机下载并导入 ${r.imported} 条模型报价，费用已按新价目重算`
     emit('changed')
   } catch (e) {
     err.value = e instanceof Error ? e.message : String(e)
@@ -69,7 +69,6 @@ async function updatePricing() {
   }
 }
 
-// 看板主机不能访问外网时，把在别处下载的价目 JSON 传上来，走 /v1/pricing/import
 const fileInput = ref<HTMLInputElement | null>(null)
 
 function pickPricingFile() {
@@ -190,8 +189,8 @@ async function remove(hostId: string) {
             </template>
             <template v-else>读取中…</template>
             <br />
-            费用在查询时按价目折算，刷新后历史数据一并重算。新模型需上游 LiteLLM
-            已收录；看板主机不能访问外网时，在别处下载价目 JSON 后用「导入文件」上传。
+            更新时由当前浏览器下载 LiteLLM 价目表并上传，看板主机无需访问外网。也可用「导入文件」上传已有的价目 JSON。
+            历史费用按新价目重算。
           </p>
         </div>
         <div style="display: flex; gap: 6px; flex-shrink: 0">

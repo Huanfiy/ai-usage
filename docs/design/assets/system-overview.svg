@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 640" role="img" aria-labelledby="title desc">
   <title id="title">AI Usage 系统全景</title>
-  <desc id="desc">多台宿主机上的采集端只读解析本机 AI 工具日志，经 gzip ingest 上报到独立部署的看板端；浏览器只访问看板。</desc>
+  <desc id="desc">多台宿主机上的采集端只读解析本机 AI 工具日志，经 gzip ingest 上报到独立部署的看板端；浏览器查询看板，可手动下载价目表并上传。</desc>
   <defs>
     <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 z" fill="#64748b"/>
@@ -21,7 +21,7 @@
   </g>
   <circle cx="428" cy="110" r="8" fill="#f59e0b"/>
   <text x="448" y="115" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Noto Sans SC',sans-serif" font-size="14" font-weight="600" fill="#0f172a">浏览器</text>
-  <text x="548" y="115" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Noto Sans SC',sans-serif" font-size="12" fill="#64748b">只访问看板，不接触宿主机日志</text>
+  <text x="548" y="115" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Noto Sans SC',sans-serif" font-size="12" fill="#64748b">查询看板，不接触宿主机日志</text>
 
   <line x1="550" y1="136" x2="550" y2="168" stroke="#94a3b8" stroke-width="1.6" marker-end="url(#arr)"/>
   <text x="562" y="158" font-family="system-ui,-apple-system,'Segoe UI','PingFang SC','Noto Sans SC',sans-serif" font-size="11" fill="#64748b">查询 / 静态 UI</text>
