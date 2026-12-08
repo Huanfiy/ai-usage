@@ -1,54 +1,47 @@
 #!/usr/bin/env bash
-# 本机开发入口：构建、启动看板、清理产物。任意目录执行均可。
+# 本机开发与构建入口。任意目录执行均可。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-BIND_DEFAULT="127.0.0.1:3847"
-AGENT_PANEL_DEFAULT="127.0.0.1:3848"
-AGENT_SERVICE="ai-usage-agent.service"
-VITE_URL="http://127.0.0.1:5173"
 MUSL_TARGET="x86_64-unknown-linux-musl"
 PRICING_SNAPSHOT="crates/dash/pricing/litellm-snapshot.json"
+AGENT_SERVICE="ai-usage-agent.service"
+DEV_DASH_PORT=13847
+DEV_PANEL_PORT=13848
+DEV_UI_PORT=15173
+DEV_PIDS=()
+DEV_DIR=""
 
 log() { printf '==> %s\n' "$*"; }
 err() { printf 'run.sh: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
-
-need_cmd() {
-  command -v "$1" >/dev/null 2>&1 || die "未找到命令: $1"
-}
+need_cmd() { command -v "$1" >/dev/null 2>&1 || die "未找到命令: $1"; }
+port_open() { (echo >/dev/tcp/"$1"/"$2") >/dev/null 2>&1; }
 
 usage() {
   cat <<'EOF'
 用法: ./run.sh <命令> [参数]
 
 命令:
-  build [release|musl] 构建 Web UI 与采集/看板二进制（默认 debug；musl 为静态发布）
-  run   [release] [...] 启动看板；端口已被本看板占用则先结束再启动
-  dev                  看板 API + Vite 热更新（改 UI 不必重编二进制）
-  agent [release] [...] 转发给 ai-usage-agent（缺二进制时先编）
-  agent [release] reload
-                       编采集端、装到 user service 路径并重启
-                       （已有 service 时用这个，不要再开前台 daemon）
-  panel                打开采集端本机面板（默认 http://127.0.0.1:3848）
-  dash  [release] [...] 转发给 ai-usage-dash
-  test  [...]          cargo test --workspace；其余参数原样转发
-  pricing              刷新内置价目快照（发版前；build musl 会自动做，CI 跳过）
-  clean [all]          清理构建产物；all 含 node_modules
+  build [release|musl]    构建 Web UI 与两端二进制（默认 debug；musl 为静态发布）
+  dev [agent|dash] [--ui] [--no-join]
+                          即用即清的隔离开发环境（默认 dash + agent 一对并自动配对；
+                          不碰 3847/3848 主服务与本机配置，退出自动清理临时目录）
+  test [...]              cargo test --workspace；其余参数原样转发
+  agent [release] [...]   转发给 ai-usage-agent；agent reload 重编并重启 user service
+  dash  [release] [...]   转发给 ai-usage-dash
+  clean [all]             清理构建产物；all 含 node_modules
 
 示例:
+  ./run.sh dev            # 隔离的看板 + 采集端一对（自动配对并首轮同步）
+  ./run.sh dev --ui       # 同上，额外挂上 Vite 前端热更新
+  ./run.sh dev agent      # 只起隔离采集端面板
+  ./run.sh dev dash --ui  # 只起隔离看板 + Vite 热更新
   ./run.sh build
-  ./run.sh build musl
-  ./run.sh run
-  ./run.sh run --bind 127.0.0.1:3847
-  ./run.sh dev
-  ./run.sh agent init --url http://127.0.0.1:3847
-  ./run.sh agent reload
-  ./run.sh panel
-  ./run.sh pricing
-  ./run.sh clean
+  ./run.sh agent reload   # 编采集端、装到 user service 路径并重启
+  ./run.sh test
 EOF
 }
 
@@ -88,13 +81,12 @@ cargo_bins() {
   local profile="$1"
   shift
   need_cmd cargo
-  local args=()
+  local args=() p
   if [[ "$profile" == musl ]]; then
     need_cmd rustup
     need_cmd musl-gcc
-    if ! rustup target list --installed | grep -qx "$MUSL_TARGET"; then
-      die "未安装 musl target。先执行: rustup target add $MUSL_TARGET"
-    fi
+    rustup target list --installed | grep -qx "$MUSL_TARGET" \
+      || die "未安装 musl target。先执行: rustup target add $MUSL_TARGET"
     export CC_x86_64_unknown_linux_musl=musl-gcc
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
@@ -102,7 +94,6 @@ cargo_bins() {
   elif [[ "$profile" == release ]]; then
     args+=(--release)
   fi
-  local p
   for p in "$@"; do
     args+=(-p "$p")
   done
@@ -115,113 +106,59 @@ assert_static() {
   [[ -x "$bin" ]] || die "未找到二进制: $bin"
   info="$(file -b "$bin" 2>/dev/null || file "$bin")"
   log "$bin: $info"
-  if ! command -v ldd >/dev/null 2>&1; then
-    return 0
-  fi
+  command -v ldd >/dev/null 2>&1 || return 0
   ldd_out="$(ldd "$bin" 2>&1 || true)"
-  if grep -qiE 'not a dynamic executable|statically linked' <<<"$ldd_out"; then
-    return 0
-  fi
+  grep -qiE 'not a dynamic executable|statically linked' <<<"$ldd_out" && return 0
   err "$ldd_out"
   die "不是静态二进制: $bin"
 }
 
-port_open() {
-  local host="$1" port="$2"
-  (echo >/dev/tcp/"$host"/"$port") >/dev/null 2>&1
-}
-
-run_bind() {
-  local bind="$BIND_DEFAULT" prev="" a
-  for a in "$@"; do
-    if [[ "$prev" == "--bind" ]]; then
-      bind="$a"
-      prev=""
-      continue
-    fi
-    case "$a" in
-      --bind=*) bind="${a#--bind=}" ;;
-      --bind) prev="--bind" ;;
-    esac
+pick_port() {
+  local p="$1" skip="${2:-}"
+  while port_open 127.0.0.1 "$p" || [[ "$p" == "$skip" ]]; do
+    p=$((p + 1))
   done
-  printf '%s\n' "$bind"
+  printf '%s\n' "$p"
 }
 
-listen_pids() {
-  local port="$1"
-  {
-    if command -v ss >/dev/null 2>&1; then
-      ss -ltnp "sport = :${port}" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 || true
+wait_port() {
+  local host="$1" port="$2" pid="${3:-}" i
+  for i in $(seq 1 80); do
+    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      return 1
     fi
-    if command -v lsof >/dev/null 2>&1; then
-      lsof -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true
-    fi
-  } | awk 'NF && !seen[$0]++'
-}
-
-proc_cmdline() {
-  local pid="$1"
-  if [[ -r "/proc/${pid}/cmdline" ]]; then
-    tr '\0' ' ' <"/proc/${pid}/cmdline"
-  else
-    ps -o args= -p "$pid" 2>/dev/null || true
-  fi
-}
-
-stop_dash_on_bind() {
-  local bind="$1"
-  local host="${bind%:*}"
-  local port="${bind##*:}"
-  if [[ "$bind" != *:* || -z "$host" || -z "$port" ]]; then
-    return 0
-  fi
-  if ! port_open "$host" "$port"; then
-    return 0
-  fi
-
-  local pid dash_pids=() other_pids=()
-  while read -r pid; do
-    [[ -z "$pid" ]] && continue
-    if [[ "$(proc_cmdline "$pid")" == *ai-usage-dash* ]]; then
-      dash_pids+=("$pid")
-    else
-      other_pids+=("$pid")
-    fi
-  done < <(listen_pids "$port")
-
-  if [[ ${#dash_pids[@]} -eq 0 ]]; then
-    if [[ ${#other_pids[@]} -gt 0 ]]; then
-      die "无法重启：${bind} 被其他进程占用（pid ${other_pids[*]}）"
-    fi
-    die "无法重启：${bind} 已被占用"
-  fi
-
-  log "结束已占用 ${bind} 的看板（pid ${dash_pids[*]}）"
-  for pid in "${dash_pids[@]}"; do
-    kill -INT "$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+    port_open "$host" "$port" && return 0
+    sleep 0.1
   done
+  return 1
+}
 
-  local i alive
+cleanup_dev() {
+  local pid
+  trap - EXIT INT TERM
+  for pid in "${DEV_PIDS[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${DEV_PIDS[@]}"; do
+    wait "$pid" 2>/dev/null || true
+  done
+  if [[ -n "$DEV_DIR" && -d "$DEV_DIR" ]]; then
+    rm -rf "$DEV_DIR"
+  fi
+}
+
+approve_dev_join() {
+  local dash_port="$1" base="http://127.0.0.1:${dash_port}" body="" join_id="" i
   for i in $(seq 1 50); do
-    alive=0
-    for pid in "${dash_pids[@]}"; do
-      if kill -0 "$pid" 2>/dev/null; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "$alive" -eq 0 ]] && ! port_open "$host" "$port"; then
+    body="$(curl -fsS "${base}/v1/joins" 2>/dev/null || true)"
+    join_id="$(grep -oE '"join_id":"[^"]+"' <<<"$body" | head -n1 | cut -d'"' -f4 || true)"
+    if [[ -n "$join_id" ]]; then
+      curl -fsS -X POST "${base}/v1/joins/${join_id}/approve" >/dev/null
       return 0
     fi
     sleep 0.1
   done
-  for pid in "${dash_pids[@]}"; do
-    kill -KILL "$pid" 2>/dev/null || true
-  done
-  sleep 0.1
-  if port_open "$host" "$port"; then
-    die "无法释放 ${bind}"
-  fi
+  return 1
 }
 
 cmd_build() {
@@ -232,17 +169,14 @@ cmd_build() {
     musl) profile=musl ;;
     *) die "未知参数: $1（可用: release | musl）" ;;
   esac
-  if [[ $# -gt 1 ]]; then
-    die "未知参数: $*（可用: release | musl）"
-  fi
-  # 发布构建先刷新价目快照；失败沿用仓库内的现有快照。CI 从已提交的快照构建，不刷新。
+  [[ $# -le 1 ]] || die "未知参数: $*（可用: release | musl）"
+  # 发布构建前刷新内置价目快照（CI 直接使用入库快照）。
   if [[ "$profile" == musl && -z "${CI:-}" ]]; then
-    if refresh_pricing_snapshot; then
-      if snapshot_changed; then
-        log "价目快照已更新，发版前记得提交 $PRICING_SNAPSHOT"
-      fi
+    if command -v python3 >/dev/null 2>&1 && python3 "$ROOT/scripts/update-pricing-snapshot.py"; then
+      git -C "$ROOT" diff --quiet -- "$PRICING_SNAPSHOT" \
+        || log "价目快照已更新，发版前记得提交 $PRICING_SNAPSHOT"
     else
-      err "价目快照刷新失败，沿用仓库内的现有快照"
+      err "价目快照刷新失败，沿用仓库内现有快照"
     fi
   fi
   web_build
@@ -254,144 +188,116 @@ cmd_build() {
   log "完成 → $(bin_path ai-usage-dash "$profile")"
 }
 
-# 内置价目快照随代码入库，发版前在能上网的机器上刷新；看板运行不依赖外网。
-refresh_pricing_snapshot() {
-  if ! command -v python3 >/dev/null 2>&1; then
-    err "未找到命令: python3，无法刷新价目快照"
-    return 1
-  fi
-  log "刷新内置价目快照（LiteLLM）"
-  python3 "$ROOT/scripts/update-pricing-snapshot.py"
-}
-
-snapshot_changed() {
-  ! git -C "$ROOT" diff --quiet -- "$PRICING_SNAPSHOT"
-}
-
-cmd_pricing() {
-  if [[ $# -gt 0 ]]; then
-    die "pricing 不接受参数"
-  fi
-  refresh_pricing_snapshot
-  if snapshot_changed; then
-    git -C "$ROOT" --no-pager diff --stat -- "$PRICING_SNAPSHOT"
-    log "快照已更新，随下次提交入库"
-  else
-    log "快照无变化"
-  fi
-}
-
-cmd_run() {
-  local profile=debug extras=()
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
-      --release|release) profile=release ;;
-      *) extras+=("$arg") ;;
+cmd_dev() {
+  local mode="pair" with_ui=0 auto_join=1
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      agent|dash)
+        [[ "$mode" == "pair" ]] || die "dev 只能指定一个目标: $1"
+        mode="$1"
+        ;;
+      --ui) with_ui=1 ;;
+      --no-join) auto_join=0 ;;
+      -h|--help)
+        usage
+        return 0
+        ;;
+      *) die "未知 dev 参数: $1（可用: [agent|dash] [--ui] [--no-join]）" ;;
     esac
+    shift
   done
-  web_install
-  if [[ ! -f "$ROOT/web/dist/index.html" ]]; then
+  [[ "$mode" != "agent" || "$with_ui" -eq 0 ]] || die "dev agent 不支持 --ui"
+
+  local bins=()
+  [[ "$mode" == "agent" ]] || bins+=(ai-usage-dash)
+  [[ "$mode" == "dash" ]] || bins+=(ai-usage-agent)
+  if [[ "$mode" != "agent" && "$with_ui" -eq 0 && ! -f "$ROOT/web/dist/index.html" ]]; then
     web_build
   fi
-  cargo_bins "$profile" ai-usage-dash
-  stop_dash_on_bind "$(run_bind "${extras[@]}")"
-  log "启动看板（Ctrl+C 结束）"
-  exec "$(bin_path ai-usage-dash "$profile")" serve "${extras[@]}"
-}
-
-cmd_dev() {
-  if [[ $# -gt 0 ]]; then
-    die "dev 不接受参数"
+  [[ "$with_ui" -eq 0 ]] || web_install
+  if [[ "$mode" == "pair" && "$auto_join" -eq 1 ]]; then
+    need_cmd curl
   fi
-  web_install
-  cargo_bins debug ai-usage-dash
+  cargo_bins debug "${bins[@]}"
 
-  local dash_pid=""
-  cleanup() {
-    trap - EXIT INT TERM
-    if [[ -n "$dash_pid" ]] && kill -0 "$dash_pid" 2>/dev/null; then
-      kill "$dash_pid" 2>/dev/null || true
-      wait "$dash_pid" 2>/dev/null || true
-    fi
-  }
+  DEV_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ai-usage-dev.XXXXXX")"
+  trap cleanup_dev EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
-  if port_open 127.0.0.1 3847; then
-    log "复用已在监听的看板 API  http://${BIND_DEFAULT}"
-  else
-    mkdir -p "$ROOT/tmp"
-    local logf="$ROOT/tmp/dash-dev.log"
-    "$(bin_path ai-usage-dash debug)" serve --bind "$BIND_DEFAULT" >"$logf" 2>&1 &
+  local dash_port="" panel_port="" ui_port="" dash_pid="" ui_pid="" agent_pid=""
+  if [[ "$mode" != "agent" ]]; then
+    dash_port="$(pick_port "$DEV_DASH_PORT")"
+    RUST_LOG="${RUST_LOG:-warn}" "$(bin_path ai-usage-dash debug)" \
+      --config "$DEV_DIR/dash.toml" --data-dir "$DEV_DIR/dash-data" \
+      serve --bind "127.0.0.1:${dash_port}" >"$DEV_DIR/dash.log" 2>&1 &
     dash_pid=$!
-    trap cleanup EXIT
-    trap 'cleanup; exit 130' INT TERM
-    sleep 0.2
-    if ! kill -0 "$dash_pid" 2>/dev/null; then
-      cat "$logf" >&2 || true
-      die "看板启动失败，日志: $logf"
-    fi
-    log "看板 API  http://${BIND_DEFAULT}  （日志 $logf）"
-  fi
-
-  log "Vite UI   ${VITE_URL}"
-  (cd "$ROOT/web" && npm run dev)
-}
-
-agent_config_path() {
-  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-    printf '%s\n' "$XDG_CONFIG_HOME/ai-usage/agent.toml"
-  else
-    printf '%s\n' "$HOME/.config/ai-usage/agent.toml"
-  fi
-}
-
-agent_panel_bind() {
-  local toml bind=""
-  toml="$(agent_config_path)"
-  if [[ -f "$toml" ]]; then
-    bind="$(awk -F'=' '
-      $1 ~ /^[ \t]*bind[ \t]*$/ {
-        v=$2
-        gsub(/^[ \t"]+|[ \t"]+$/, "", v)
-        print v
-        exit
-      }
-    ' "$toml")"
-  fi
-  if [[ -z "$bind" ]]; then
-    bind="$AGENT_PANEL_DEFAULT"
-  fi
-  printf '%s\n' "$bind"
-}
-
-agent_service_bin() {
-  local show path=""
-  if command -v systemctl >/dev/null 2>&1; then
-    show="$(systemctl --user show -p ExecStart --value "$AGENT_SERVICE" 2>/dev/null || true)"
-    if [[ "$show" =~ path=([^[:space:];]+) ]]; then
-      path="${BASH_REMATCH[1]}"
+    DEV_PIDS+=("$dash_pid")
+    if ! wait_port 127.0.0.1 "$dash_port" "$dash_pid"; then
+      cat "$DEV_DIR/dash.log" >&2 || true
+      die "沙箱看板启动失败"
     fi
   fi
-  if [[ -z "$path" ]]; then
-    path="$HOME/.local/bin/ai-usage-agent"
+
+  if [[ "$with_ui" -eq 1 ]]; then
+    ui_port="$(pick_port "$DEV_UI_PORT")"
+    (
+      cd "$ROOT/web"
+      VITE_API_URL="http://127.0.0.1:${dash_port}" \
+        exec ./node_modules/.bin/vite --host 127.0.0.1 --port "$ui_port" --strictPort
+    ) >"$DEV_DIR/vite.log" 2>&1 &
+    ui_pid=$!
+    DEV_PIDS+=("$ui_pid")
+    if ! wait_port 127.0.0.1 "$ui_port" "$ui_pid"; then
+      cat "$DEV_DIR/vite.log" >&2 || true
+      die "Vite 启动失败"
+    fi
   fi
-  printf '%s\n' "$path"
+
+  if [[ "$mode" != "dash" ]]; then
+    panel_port="$(pick_port "$DEV_PANEL_PORT" "$dash_port")"
+    {
+      printf 'bind = "127.0.0.1:%s"\n' "$panel_port"
+      if [[ "$mode" == "pair" ]]; then
+        printf '\n[[destinations]]\nurl = "http://127.0.0.1:%s"\ntoken = ""\n' "$dash_port"
+      fi
+    } >"$DEV_DIR/agent.toml"
+    "$(bin_path ai-usage-agent debug)" \
+      --config "$DEV_DIR/agent.toml" --data-dir "$DEV_DIR/agent-data" \
+      daemon >"$DEV_DIR/agent.log" 2>&1 &
+    agent_pid=$!
+    DEV_PIDS+=("$agent_pid")
+    if ! wait_port 127.0.0.1 "$panel_port" "$agent_pid"; then
+      cat "$DEV_DIR/agent.log" >&2 || true
+      die "沙箱采集端启动失败"
+    fi
+  fi
+
+  log "沙箱目录  ${DEV_DIR}（Ctrl+C 停止并自动清理，不影响主服务）"
+  [[ -z "$ui_port" ]] || log "Vite UI   http://127.0.0.1:${ui_port}  → API http://127.0.0.1:${dash_port}"
+  [[ -z "$dash_port" || -n "$ui_port" ]] || log "看板      http://127.0.0.1:${dash_port}"
+  [[ -z "$panel_port" ]] || log "采集面板  http://127.0.0.1:${panel_port}"
+
+  if [[ "$mode" == "pair" && "$auto_join" -eq 1 ]]; then
+    if approve_dev_join "$dash_port"; then
+      log "已自动完成配对，等待首次本机同步…"
+    else
+      err "自动配对超时，请在看板设置页手动批准"
+    fi
+  fi
+
+  wait -n "${DEV_PIDS[@]}"
 }
 
-agent_service_present() {
-  command -v systemctl >/dev/null 2>&1 || return 1
-  systemctl --user is-enabled "$AGENT_SERVICE" >/dev/null 2>&1 \
-    || systemctl --user is-active "$AGENT_SERVICE" >/dev/null 2>&1
-}
-
-install_agent_bin() {
-  local src dst dir tmp
+cmd_agent_reload() {
+  local src dst dir tmp cfg bind host port
+  cargo_bins "$PROFILE" ai-usage-agent
   src="$(bin_path ai-usage-agent "$PROFILE")"
-  dst="$(agent_service_bin)"
   [[ -x "$src" ]] || die "未找到二进制: $src"
-  if [[ "$(basename "$dst")" != "ai-usage-agent" ]]; then
-    die "拒绝覆盖非采集端路径: $dst"
-  fi
+  dst="$(command -v systemctl >/dev/null 2>&1 && systemctl --user show -p ExecStart --value "$AGENT_SERVICE" 2>/dev/null | sed -n 's/.*path=\([^[:space:];]*\).*/\1/p' || true)"
+  dst="${dst:-$HOME/.local/bin/ai-usage-agent}"
+  [[ "$(basename "$dst")" == "ai-usage-agent" ]] || die "拒绝覆盖非采集端路径: $dst"
+
   dir="$(dirname "$dst")"
   mkdir -p "$dir"
   tmp="${dst}.new.$$"
@@ -399,79 +305,39 @@ install_agent_bin() {
   chmod 755 "$tmp"
   mv "$tmp" "$dst"
   log "已安装 $dst"
-}
 
-wait_panel() {
-  local bind="$1"
-  local host="${bind%:*}"
-  local port="${bind##*:}"
-  local i
-  for i in $(seq 1 50); do
-    if port_open "$host" "$port"; then
-      return 0
-    fi
-    sleep 0.1
-  done
-  return 1
-}
-
-cmd_agent_reload() {
-  cargo_bins "$PROFILE" ai-usage-agent
-  install_agent_bin
-  if agent_service_present; then
+  if command -v systemctl >/dev/null 2>&1 && {
+    systemctl --user is-enabled "$AGENT_SERVICE" >/dev/null 2>&1 \
+      || systemctl --user is-active "$AGENT_SERVICE" >/dev/null 2>&1
+  }; then
     log "重启 $AGENT_SERVICE"
     systemctl --user restart "$AGENT_SERVICE"
-    if ! wait_panel "$(agent_panel_bind)"; then
-      err "service 已重启，但面板尚未监听 $(agent_panel_bind)"
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}/ai-usage/agent.toml"
+    bind="$(sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" 2>/dev/null | head -n1)"
+    bind="${bind:-127.0.0.1:3848}"
+    host="${bind%:*}"
+    port="${bind##*:}"
+    wait_port "$host" "$port" || {
+      err "service 已重启，但面板尚未监听 ${bind}"
       systemctl --user --no-pager --full status "$AGENT_SERVICE" >&2 || true
       exit 1
-    fi
-    log "面板  http://$(agent_panel_bind)"
+    }
+    log "面板  http://${bind}"
   else
-    log "未安装 user service。前台：./run.sh agent daemon"
-    log "安装 service：./run.sh agent daemon install"
-  fi
-}
-
-cmd_agent_panel() {
-  if [[ $# -gt 0 ]]; then
-    die "panel 不接受参数"
-  fi
-  local bind url
-  bind="$(agent_panel_bind)"
-  url="http://${bind}"
-  local host="${bind%:*}"
-  local port="${bind##*:}"
-  if ! port_open "$host" "$port"; then
-    die "面板未在监听 ${bind}。已有 service 时用 ./run.sh agent reload，否则 ./run.sh agent daemon"
-  fi
-  log "$url"
-  if command -v xdg-open >/dev/null 2>&1 && [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
-    xdg-open "$url" >/dev/null 2>&1 || true
+    log "未安装 user service。前台：./run.sh agent daemon ；安装：./run.sh agent daemon install"
   fi
 }
 
 cmd_agent() {
   take_profile "$@"
   local sub="${REST[0]:-}"
-  case "$sub" in
-    reload)
-      if [[ ${#REST[@]} -gt 1 ]]; then
-        die "未知参数: ${REST[*]:1}（可用: ./run.sh agent reload  或  ./run.sh agent release reload）"
-      fi
-      cmd_agent_reload
-      ;;
-    panel)
-      if [[ ${#REST[@]} -gt 1 ]]; then
-        die "未知参数: ${REST[*]:1}"
-      fi
-      cmd_agent_panel
-      ;;
-    *)
-      cargo_bins "$PROFILE" ai-usage-agent
-      exec "$(bin_path ai-usage-agent "$PROFILE")" "${REST[@]}"
-      ;;
-  esac
+  if [[ "$sub" == "reload" ]]; then
+    [[ ${#REST[@]} -le 1 ]] || die "未知参数: ${REST[*]:1}"
+    cmd_agent_reload
+    return
+  fi
+  cargo_bins "$PROFILE" ai-usage-agent
+  exec "$(bin_path ai-usage-agent "$PROFILE")" "${REST[@]}"
 }
 
 cmd_dash() {
@@ -480,25 +346,16 @@ cmd_dash() {
   exec "$(bin_path ai-usage-dash "$PROFILE")" "${REST[@]}"
 }
 
-cmd_test() {
-  need_cmd cargo
-  cargo test --workspace "$@"
-}
-
 cmd_clean() {
-  local all=0
   case "${1:-}" in
     "") ;;
-    all|--all) all=1 ;;
+    all|--all) ;;
     *) die "未知参数: $1（可用: all）" ;;
   esac
-  if command -v cargo >/dev/null 2>&1; then
-    log "cargo clean"
-    cargo clean
-  fi
+  command -v cargo >/dev/null 2>&1 && { log "cargo clean"; cargo clean; }
   log "删除 web/dist crates/dash/web-dist"
   rm -rf "$ROOT/web/dist" "$ROOT/crates/dash/web-dist"
-  if [[ "$all" -eq 1 ]]; then
+  if [[ "${1:-}" == all || "${1:-}" == --all ]]; then
     log "删除 web/node_modules"
     rm -rf "$ROOT/web/node_modules"
   fi
@@ -510,19 +367,12 @@ main() {
   case "$cmd" in
     ""|-h|--help|help) usage ;;
     build) cmd_build "$@" ;;
-    run) cmd_run "$@" ;;
     dev) cmd_dev "$@" ;;
+    test) need_cmd cargo; cargo test --workspace "$@" ;;
     agent) cmd_agent "$@" ;;
-    panel) cmd_agent_panel "$@" ;;
     dash) cmd_dash "$@" ;;
-    test) cmd_test "$@" ;;
-    pricing) cmd_pricing "$@" ;;
     clean) cmd_clean "$@" ;;
-    *)
-      err "未知命令: $cmd"
-      usage >&2
-      exit 1
-      ;;
+    *) err "未知命令: $cmd"; usage >&2; exit 1 ;;
   esac
 }
 

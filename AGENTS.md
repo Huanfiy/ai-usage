@@ -29,7 +29,7 @@ fixtures/cursor/   Cursor CSV 夹具
 deploy/            systemd 与 Dockerfile.dash
 docs/design/       系统架构与解析边界
 scripts/           价目快照脚本
-run.sh             本机开发入口（build / run / clean …）
+run.sh             本机开发与构建入口（dev / build / test …）
 tmp/               本地产物，不入库
 ```
 
@@ -39,17 +39,14 @@ tmp/               本地产物，不入库
 
 | 命令 | 用途 |
 | --- | --- |
+| `./run.sh dev` | 启动即用即清的隔离 `dash + agent` 沙箱（可加 `--ui` / `agent` / `dash`） |
 | `./run.sh build` | 构建 Web UI 与两端二进制（host gnu，默认 debug） |
 | `./run.sh build musl` | 静态 musl 发布构建，产物在 `target/x86_64-unknown-linux-musl/release/` |
-| `./run.sh run` | 启动看板 |
-| `./run.sh dev` | 看板 API + Vite 热更新 |
 | `./run.sh test` | `cargo test --workspace` |
-| `./run.sh clean` | 清理构建产物 |
 | `./run.sh agent …` | 采集端 CLI |
 | `./run.sh agent reload` | 编采集端、装入 user service 并重启 |
-| `./run.sh panel` | 打开采集端本机面板 |
 | `./run.sh dash …` | 看板 CLI |
-| `./run.sh pricing` | 刷新内置价目快照（`build musl` 前自动执行，CI 跳过） |
+| `./run.sh clean` | 清理构建产物 |
 
 ## 索引
 

@@ -28,7 +28,7 @@
 
 浏览器打开 http://127.0.0.1:3847 。采集端本机面板在 http://127.0.0.1:3848 。
 
-从源码开发用 `./run.sh run` 起看板，再 `./run.sh agent init …`。已装 user service 时用 `./run.sh agent reload`，不要再开一条前台 daemon。全部命令见 `./run.sh help`。
+从源码开发用 `./run.sh dev` 一键启动隔离的看板与采集端一对（自动配对、不碰本机配置与运行中的主服务，退出即清理；改 UI 可加 `--ui`）。已装 user service 时用 `./run.sh agent reload` 更新重启，不要再开一条前台 daemon。全部命令见 `./run.sh help`。
 
 ## 安装（Linux x86_64）
 
@@ -54,7 +54,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 **看板暴露**：默认绑回环 `127.0.0.1:3847`。绑非回环须设 `ui_token`，或加 `--behind-proxy`。
 
-**费用**：查询时用构建期嵌入的 LiteLLM 价目快照（MIT）。快照随代码入库，`./run.sh build musl` 发版前自动刷新（也可单独 `./run.sh pricing`），看板运行不依赖外网。设置页点击「更新价目表」，由当前浏览器下载并上传到看板，看板主机无需访问外网。浏览器也不能访问上游时，可用「导入文件」上传已有的价目 JSON。两种方式都立即生效，无需重启。命令行仍可用 `ai-usage-dash pricing update` 从运行命令的主机下载，或用 `ai-usage-dash pricing import <file>` 导入文件。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。细节见 [docs/design/architecture.md](docs/design/architecture.md)。
+**费用**：查询时用构建期嵌入的 LiteLLM 价目快照（MIT）。快照随代码入库，`./run.sh build musl` 发版前自动刷新（也可直接运行 `scripts/update-pricing-snapshot.py`），看板运行不依赖外网。设置页点击「更新价目表」，由当前浏览器下载并上传到看板，看板主机无需访问外网。浏览器也不能访问上游时，可用「导入文件」上传已有的价目 JSON。两种方式都立即生效，无需重启。命令行仍可用 `ai-usage-dash pricing update` 从运行命令的主机下载，或用 `ai-usage-dash pricing import <file>` 导入文件。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。细节见 [docs/design/architecture.md](docs/design/architecture.md)。
 
 **多机**：看板部署到一台机器，各宿主机 agent 向外推送。同一采集端可同时向多个看板地址上报。
 
