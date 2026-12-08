@@ -1,15 +1,22 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, type HostRow, type PricingStatus } from '../api'
-import { fmtTime } from '../format'
+import { fmtTime, type DisplayTz } from '../format'
+
+const TZ_OPTS = [
+  { id: 'CST', label: 'CST (UTC+8)' },
+  { id: 'UTC', label: 'UTC' },
+] as const
 
 const props = defineProps<{
   hideProjects: boolean
+  tz: DisplayTz
   hosts: HostRow[]
 }>()
 
 const emit = defineEmits<{
   'update:hideProjects': [boolean]
+  'update:tz': [DisplayTz]
   changed: []
 }>()
 
@@ -155,6 +162,28 @@ async function remove(hostId: string) {
     <p v-if="err" class="err">{{ err }}</p>
 
     <section class="card" style="margin-bottom: 12px">
+      <h2>显示</h2>
+      <div class="switch-row">
+        <div>
+          <div class="switch-title">显示时区</div>
+          <p class="switch-hint">统一看板趋势图、分时活跃图、会话列表与时间范围的显示基准（默认 CST · UTC+8）。</p>
+        </div>
+        <div class="tz-pills" role="radiogroup" aria-label="显示时区">
+          <button
+            v-for="opt in TZ_OPTS"
+            :key="opt.id"
+            type="button"
+            class="chip"
+            role="radio"
+            :aria-checked="tz === opt.id"
+            :class="{ active: tz === opt.id }"
+            @click="emit('update:tz', opt.id)"
+          >{{ opt.label }}</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" style="margin-bottom: 12px">
       <h2>隐私</h2>
       <div class="switch-row">
         <div>
@@ -185,7 +214,7 @@ async function remove(hostId: string) {
           <p class="switch-hint">
             <template v-if="pricing">
               {{ pricing.models }} 个模型 ·
-              {{ pricing.updated_at ? `更新于 ${fmtTime(pricing.updated_at)}` : '无更新时间' }}
+              {{ pricing.updated_at ? `更新于 ${fmtTime(pricing.updated_at, tz)}` : '无更新时间' }}
             </template>
             <template v-else>读取中…</template>
             <br />
@@ -226,7 +255,7 @@ async function remove(hostId: string) {
           <tr v-for="j in joins" :key="j.join_id">
             <td>{{ j.hostname }}</td>
             <td class="mono">{{ j.confirm_pin }}</td>
-            <td>{{ fmtTime(j.created_at) }}</td>
+            <td>{{ fmtTime(j.created_at, tz) }}</td>
             <td>
               <button type="button" class="chip" @click="approve(j.join_id)">批准</button>
               <button type="button" class="chip" @click="deny(j.join_id)">拒绝</button>
@@ -253,7 +282,7 @@ async function remove(hostId: string) {
           <tr v-for="t in tokens" :key="t.host_id + t.token_prefix">
             <td>{{ t.hostname }}</td>
             <td class="mono">{{ t.token_prefix }}</td>
-            <td>{{ hostSeen[t.host_id] ? fmtTime(hostSeen[t.host_id]) : '—' }}</td>
+            <td>{{ hostSeen[t.host_id] ? fmtTime(hostSeen[t.host_id], tz) : '—' }}</td>
             <td>{{ t.revoked_at ? '已吊销' : '有效' }}</td>
             <td>
               <button v-if="!t.revoked_at" type="button" class="chip" @click="revoke(t.host_id)">吊销</button>
@@ -266,3 +295,11 @@ async function remove(hostId: string) {
     </section>
   </div>
 </template>
+
+<style scoped>
+.tz-pills {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+</style>

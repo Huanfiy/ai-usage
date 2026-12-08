@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, type BreakdownItem, type CursorAccountRow, type Query } from '../api'
-import { fmtTime, fmtTimeTick, fmtTokens, fmtUsd } from '../format'
+import { fmtTime, fmtTimeTick, fmtTokens, fmtUsd, type DisplayTz } from '../format'
 import { billingCycleWindow } from '../timeRange'
+
+const props = defineProps<{ tz?: DisplayTz }>()
 
 const items = ref<CursorAccountRow[]>([])
 const staleDays = ref(7)
@@ -15,8 +17,8 @@ type AcctUsage = {
   error: string
   /** 统计窗口起点（ISO）；账期切换后与新窗口不一致即视为缓存失效 */
   from: string
-  /** 弹层标题里的窗口说明，如「本账期（09/17 03:00 起）」 */
-  label: string
+  /** 是否有服务端/反推账期起点（false 时按近 30 天兜底） */
+  hasCycle: boolean
   models: BreakdownItem[]
   totalTokens: number
   totalCost: number
@@ -71,7 +73,7 @@ async function restore(a: CursorAccountRow) {
 }
 
 function archiveReason(a: CursorAccountRow): string {
-  if (a.archived_at) return `手动归档 ${fmtTime(a.archived_at)}`
+  if (a.archived_at) return `手动归档 ${fmtTime(a.archived_at, props.tz)}`
   const days = Math.max(1, Math.floor((Date.now() - new Date(a.fetched_at).getTime()) / 86_400_000))
   return `已 ${days} 天未上报`
 }
@@ -176,13 +178,18 @@ const FALLBACK_DAYS = 30
 
 // 悬浮弹层的统计窗口：本账期（billing_cycle_start → 现在）。
 // 旧采集端不报 start 时按月账期从 billing_cycle_end 反推；连 end 都没有才退回近 30 天。
-type UsageWindow = { from: Date; to: Date; label: string }
+type UsageWindow = { from: Date; to: Date; hasCycle: boolean }
 function usageWindow(a: CursorAccountRow, now = new Date()): UsageWindow {
   const cycle = billingCycleWindow(a.billing_cycle_start, a.billing_cycle_end, now)
   if (cycle) {
-    return { from: cycle.from, to: cycle.to, label: `本账期（${fmtTimeTick(cycle.from.toISOString(), true)} 起）` }
+    return { from: cycle.from, to: cycle.to, hasCycle: true }
   }
-  return { from: new Date(now.getTime() - FALLBACK_DAYS * 86_400_000), to: now, label: `近 ${FALLBACK_DAYS} 天` }
+  return { from: new Date(now.getTime() - FALLBACK_DAYS * 86_400_000), to: now, hasCycle: false }
+}
+
+function usageTitle(u?: AcctUsage): string {
+  if (!u || !u.hasCycle) return `近 ${FALLBACK_DAYS} 天`
+  return `本账期（${fmtTimeTick(u.from, true, props.tz)} 起）`
 }
 
 // 悬浮时按需拉取该账号（acct:<hash>）本账期的模型分布与费用估算
@@ -193,7 +200,7 @@ async function onEnter(a: CursorAccountRow) {
   const from = win.from.toISOString()
   const cached = usage.value[key]
   if (cached && !cached.error && !cached.loading && cached.from === from) return
-  usage.value[key] = { loading: true, error: '', from, label: win.label, models: [], totalTokens: 0, totalCost: 0 }
+  usage.value[key] = { loading: true, error: '', from, hasCycle: win.hasCycle, models: [], totalTokens: 0, totalCost: 0 }
   const q: Query = {
     from,
     to: win.to.toISOString(),
@@ -206,7 +213,7 @@ async function onEnter(a: CursorAccountRow) {
       loading: false,
       error: '',
       from,
-      label: win.label,
+      hasCycle: win.hasCycle,
       models: all.slice(0, 10),
       totalTokens: all.reduce((s, x) => s + (x.tokens || 0), 0),
       totalCost: all.reduce((s, x) => s + (x.cost_usd || 0), 0),
@@ -216,7 +223,7 @@ async function onEnter(a: CursorAccountRow) {
       loading: false,
       error: e instanceof Error ? e.message : String(e),
       from,
-      label: win.label,
+      hasCycle: win.hasCycle,
       models: [],
       totalTokens: 0,
       totalCost: 0,
@@ -275,7 +282,7 @@ function onLeave() {
                 <span
                   class="reset"
                   :class="{ soon: countdown(a.billing_cycle_end)?.soon }"
-                  :title="a.billing_cycle_end ? `账期重置于 ${fmtTime(a.billing_cycle_end)}` : undefined"
+                  :title="a.billing_cycle_end ? `账期重置于 ${fmtTime(a.billing_cycle_end, tz)}` : undefined"
                 >{{ countdown(a.billing_cycle_end) ? `重置 ${countdown(a.billing_cycle_end)!.text}` : '' }}</span>
                 <b class="val">{{ pctText(a.api_percent) }}</b>
               </div>
@@ -287,7 +294,7 @@ function onLeave() {
                 <span
                   class="reset"
                   :class="{ soon: countdown(a.billing_cycle_end)?.soon }"
-                  :title="a.billing_cycle_end ? `账期重置于 ${fmtTime(a.billing_cycle_end)}` : undefined"
+                  :title="a.billing_cycle_end ? `账期重置于 ${fmtTime(a.billing_cycle_end, tz)}` : undefined"
                 >{{ countdown(a.billing_cycle_end) ? `重置 ${countdown(a.billing_cycle_end)!.text}` : '' }}</span>
                 <b class="val">{{ pctText(a.auto_percent) }}</b>
               </div>
@@ -299,7 +306,7 @@ function onLeave() {
                 <span
                   class="reset"
                   :class="{ soon: countdown(a.bot_next_reset)?.soon }"
-                  :title="a.bot_next_reset ? `Bot 周期重置于 ${fmtTime(a.bot_next_reset)}` : undefined"
+                  :title="a.bot_next_reset ? `Bot 周期重置于 ${fmtTime(a.bot_next_reset, tz)}` : undefined"
                 >{{ countdown(a.bot_next_reset) ? `重置 ${countdown(a.bot_next_reset)!.text}` : '' }}</span>
                 <b class="val">{{ pctText(a.bot_percent) }}</b>
               </div>
@@ -316,7 +323,7 @@ function onLeave() {
             title="本账期总消耗：包含额度内已用（plan.used）+ 超出后累计的附赠消耗（breakdown.bonus），随账期重置"
           >已用量 {{ usd(a.total_used_cents) }}</div>
           <div class="foot">
-            <span>快照 {{ fmtTime(a.fetched_at) }}</span>
+            <span>快照 {{ fmtTime(a.fetched_at, tz) }}</span>
             <button
               type="button"
               class="archive-btn"
@@ -329,8 +336,8 @@ function onLeave() {
           <div v-if="hoverHash === a.account_hash" class="usage-pop">
             <div
               class="pop-title"
-              :title="usage[a.account_hash] ? `统计窗口 ${fmtTime(usage[a.account_hash].from)} → 现在` : undefined"
-            >{{ usage[a.account_hash]?.label ?? '本账期' }}模型用量 · 费用为估算</div>
+              :title="usage[a.account_hash] ? `统计窗口 ${fmtTime(usage[a.account_hash].from, tz)} → 现在` : undefined"
+            >{{ usageTitle(usage[a.account_hash]) }}模型用量 · 费用为估算</div>
             <div v-if="usage[a.account_hash]?.loading" class="pop-hint">加载中…</div>
             <div v-else-if="usage[a.account_hash]?.error" class="pop-hint pop-err">
               {{ usage[a.account_hash].error }}
@@ -366,7 +373,7 @@ function onLeave() {
             </div>
             <div class="arch-meta">
               <span>{{ archiveReason(a) }}</span>
-              <span>快照 {{ fmtTime(a.fetched_at) }}</span>
+              <span>快照 {{ fmtTime(a.fetched_at, tz) }}</span>
             </div>
             <div
               class="arch-sum"

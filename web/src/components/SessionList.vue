@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import type { HostRow, SessionRow, TokenTotals } from '../api'
-import { fmtDur, fmtSessionSpan, fmtTokens } from '../format'
+import type { SessionRow, TokenTotals } from '../api'
+import { fmtDur, fmtSessionSpan, fmtTokens, type DisplayTz } from '../format'
 
-const props = defineProps<{ sessions: SessionRow[]; hosts?: HostRow[] }>()
+const props = defineProps<{ sessions: SessionRow[]; tz?: DisplayTz }>()
 
 const PAGE_SIZES = [10, 20, 50]
 const pageSize = ref(10)
@@ -56,14 +56,6 @@ const COL_TIPS: {
   },
 ]
 
-const tzByHost = computed(() => {
-  const m = new Map<string, string>()
-  for (const h of props.hosts ?? []) {
-    if (h.timezone) m.set(h.host_id, h.timezone)
-  }
-  return m
-})
-
 const total = computed(() => props.sessions.length)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
@@ -102,10 +94,6 @@ function goto(p: number) {
 
 function sessionKey(s: SessionRow): string {
   return s.host_id + s.session_hash
-}
-
-function sessionTz(s: SessionRow): string | null {
-  return tzByHost.value.get(s.host_id) ?? null
 }
 
 function tokenParts(s: SessionRow) {
@@ -161,7 +149,7 @@ function tipBelow(s: SessionRow): boolean {
         <tr v-for="s in pageItems" :key="sessionKey(s)">
           <td class="mono">{{ s.source }}</td>
           <td>{{ s.project }}</td>
-          <td class="mono time">{{ fmtSessionSpan(s.first_message_at, s.last_message_at, sessionTz(s)) }}</td>
+          <td class="mono time">{{ fmtSessionSpan(s.first_message_at, s.last_message_at, tz) }}</td>
           <td>{{ fmtDur(s.duration_seconds) }}</td>
           <td>{{ fmtDur(s.active_seconds) }}</td>
           <td>{{ s.user_message_count }} / {{ s.message_count }}</td>

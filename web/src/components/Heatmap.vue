@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { ActivityCell } from '../api'
-import { fmtTokens } from '../format'
+import { fmtTokens, shiftActivityGrid, type DisplayTz } from '../format'
 
-const props = defineProps<{ cells: ActivityCell[] }>()
+const props = defineProps<{ cells: ActivityCell[]; tz?: DisplayTz }>()
 
 const DAYS = ['日', '一', '二', '三', '四', '五', '六']
 
@@ -60,18 +60,9 @@ const step = layout.cell + layout.gap
 const svgW = layout.padL + 24 * step - layout.gap + layout.padR
 const svgH = layout.padT + 7 * step - layout.gap + layout.padB
 
-const grid = computed(() => {
-  const g = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => 0))
-  const off = Math.round(-new Date().getTimezoneOffset() / 60)
-  for (const c of props.cells) {
-    const dow = ((Number(c.dow) % 7) + 7) % 7
-    const hour = ((Number(c.hour) % 24) + 24) % 24
-    let idx = dow * 24 + hour + off
-    idx = ((idx % 168) + 168) % 168
-    g[Math.floor(idx / 24)][idx % 24] += Number(c.tokens) || 0
-  }
-  return { g }
-})
+const grid = computed(() => ({
+  g: shiftActivityGrid(props.cells, props.tz),
+}))
 
 const hourLabels = [0, 6, 12, 18]
 const footPad = {
@@ -126,7 +117,7 @@ function onMove(ev: MouseEvent) {
   <div class="card heat-card" :class="{ 'is-hover': hover }">
     <div class="card-head">
       <h2>分时活跃</h2>
-      <span class="heat-metric">Token</span>
+      <span class="heat-metric">Token · {{ tz ?? 'CST' }}</span>
     </div>
     <div class="heat-body">
       <svg

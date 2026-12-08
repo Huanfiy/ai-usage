@@ -40,23 +40,26 @@ export function fmtDur(s: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`
 }
 
-function localTime(iso: string): Date | null {
-  const d = new Date(iso)
-  return Number.isFinite(d.getTime()) ? d : null
+export type DisplayTz = 'CST' | 'UTC'
+export const DEFAULT_TZ: DisplayTz = 'CST'
+export const TZ_KEY = 'ai-usage.displayTz'
+
+export function normalizeDisplayTz(raw: unknown): DisplayTz {
+  return raw === 'UTC' ? 'UTC' : 'CST'
 }
 
-export function fmtTime(iso: string): string {
-  const d = localTime(iso)
-  if (!d) return ''
-  return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+export function fmtTime(iso: string, tz: string | null = DEFAULT_TZ): string {
+  const w = wallTime(iso, tzOffsetMinutes(tz))
+  if (!w) return ''
+  return `${w.y}/${pad2(w.m)}/${pad2(w.d)} ${hms(w)}`
 }
 
 /** Trend chart axis label. */
-export function fmtTimeTick(iso: string, withTime: boolean): string {
-  const d = localTime(iso)
-  if (!d) return ''
-  const date = `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`
-  return withTime ? `${date} ${pad2(d.getHours())}:${pad2(d.getMinutes())}` : date
+export function fmtTimeTick(iso: string, withTime: boolean, tz: string | null = DEFAULT_TZ): string {
+  const w = wallTime(iso, tzOffsetMinutes(tz))
+  if (!w) return ''
+  const date = `${pad2(w.m)}/${pad2(w.d)}`
+  return withTime ? `${date} ${pad2(w.h)}:${pad2(w.min)}` : date
 }
 
 /** `+08:00` / `-05:30` → minutes east of UTC. Invalid → null. */
@@ -69,6 +72,12 @@ export function parseUtcOffsetMinutes(raw?: string | null): number | null {
   if (h > 14 || min > 59) return null
   const sign = m[1] === '-' ? -1 : 1
   return sign * (h * 60 + min)
+}
+
+export function tzOffsetMinutes(tz?: string | null): number {
+  if (tz === 'CST') return 480
+  if (tz === 'UTC') return 0
+  return parseUtcOffsetMinutes(tz) ?? 480
 }
 
 type Wall = { y: number; m: number; d: number; h: number; min: number; s: number }
@@ -100,13 +109,30 @@ function hms(p: Wall): string {
 }
 
 /** Same calendar day: `8/24 01:20:33-01:20:58`. Cross-day: `8/24 01:20:33 ~ 8/25 01:20:58`. */
-export function fmtSessionSpan(fromIso: string, toIso: string, tz?: string | null): string {
-  const offset = parseUtcOffsetMinutes(tz) ?? -new Date().getTimezoneOffset()
+export function fmtSessionSpan(fromIso: string, toIso: string, tz: string | null = DEFAULT_TZ): string {
+  const offset = tzOffsetMinutes(tz)
   const a = wallTime(fromIso, offset)
   const b = wallTime(toIso, offset)
   if (!a || !b) return ''
   if (a.y === b.y && a.m === b.m && a.d === b.d) return `${md(a)} ${hms(a)}-${hms(b)}`
   return `${md(a)} ${hms(a)} ~ ${md(b)} ${hms(b)}`
+}
+
+/** Shift 7×24 UTC activity cells into the configured display timezone (`dow` 0=Sun..6=Sat). */
+export function shiftActivityGrid(
+  cells: { dow: number; hour: number; tokens: number }[],
+  tz: string | null = DEFAULT_TZ,
+): number[][] {
+  const g = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => 0))
+  const off = Math.round(tzOffsetMinutes(tz) / 60)
+  for (const c of cells) {
+    const dow = ((Number(c.dow) % 7) + 7) % 7
+    const hour = ((Number(c.hour) % 24) + 24) % 24
+    let idx = dow * 24 + hour + off
+    idx = ((idx % 168) + 168) % 168
+    g[Math.floor(idx / 24)][idx % 24] += Number(c.tokens) || 0
+  }
+  return g
 }
 
 export function fmtMetric(metric: Metric, n: number): string {

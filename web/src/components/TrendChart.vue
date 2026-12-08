@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
 import type { UsageSeries } from '../api'
-import { fmtAxisTokens, fmtInt, fmtTime, fmtTimeTick, fmtUsd } from '../format'
+import { fmtAxisTokens, fmtInt, fmtTime, fmtTimeTick, fmtUsd, type DisplayTz } from '../format'
 import {
   binWindow, fitTimeWindow, intervalLabel, panTimeWindow, smoothLine, tooltipPosition,
   timeX, visibleCurveMax, wheelZoomFactor, zoomTimeWindow, type ChartPoint, type TimeWindow,
 } from '../trend'
 
-const props = defineProps<{ series: UsageSeries | null; rangeLabel?: string; resetKey?: string }>()
+const props = defineProps<{ series: UsageSeries | null; rangeLabel?: string; resetKey?: string; tz?: DisplayTz }>()
 
 const COL = { tokens: '#3ee0b3', cost: '#f43f5e' }
 const chartId = `trend-${useId()}`
@@ -90,7 +90,7 @@ const hoverWindow = computed(() => {
   // Values always describe their actual bin, not a fraction created by zooming.
   const win = binWindow(hovered.value.time, props.series.interval_seconds, full.from, full.to)
   return {
-    label: `${fmtTime(new Date(win.from).toISOString())} – ${fmtTimeTick(new Date(win.to).toISOString(), true)}`,
+    label: `${fmtTime(new Date(win.from).toISOString(), props.tz)} – ${fmtTimeTick(new Date(win.to).toISOString(), true, props.tz)}`,
   }
 })
 
@@ -246,7 +246,7 @@ function onKey(ev: KeyboardEvent) {
         </div>
       </div>
       <div class="trend-actions">
-        <p class="range-label">{{ [rangeLabel, resolution].filter(Boolean).join(' · ') }}</p>
+        <p class="range-label">{{ [rangeLabel, resolution, tz ?? 'CST'].filter(Boolean).join(' · ') }}</p>
         <button class="reset-zoom" type="button" :disabled="!isZoomed" @click="resetView">重置</button>
       </div>
     </div>
@@ -286,7 +286,7 @@ function onKey(ev: KeyboardEvent) {
           </g>
         </g>
         <text v-for="(tick, i) in view.axisTicks" :key="'t' + i" class="axis time-tick" :x="tick.x" :y="H - 10" :text-anchor="i === view.axisTicks.length - 1 ? 'end' : 'middle'">
-          {{ fmtTimeTick(tick.t, view.span <= 36 * 3600 * 1000) }}
+          {{ fmtTimeTick(tick.t, view.span <= 36 * 3600 * 1000, tz) }}
         </text>
       </svg>
       <div

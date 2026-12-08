@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { tzOffsetMinutes } from '../format'
 import {
   PRESETS,
   customTabLabel,
   firstOfMonthYmd,
   fmtYmd,
-  parseYmd,
   resolveCustom,
   resolvePreset,
   toYmd,
+  wallParts,
   type AppliedRange,
   type PresetId,
 } from '../timeRange'
@@ -19,33 +20,34 @@ const YEAR_SPAN = 12
 
 type CalMode = 'day' | 'month' | 'year'
 
-const props = defineProps<{ applied: AppliedRange }>()
+const props = defineProps<{ applied: AppliedRange; offsetMin?: number }>()
 const emit = defineEmits<{ apply: [AppliedRange] }>()
+
+const off = computed(() => props.offsetMin ?? tzOffsetMinutes('CST'))
+const initStart = wallParts(props.applied.from, off.value)
 
 const wrap = ref<HTMLElement | null>(null)
 const preset = ref<PresetId>(props.applied.preset)
 const open = ref(false)
 const picker = ref<'from' | 'to'>('from')
 const mode = ref<CalMode>('day')
-const fromYmd = ref(toYmd(props.applied.from))
-const toYmdVal = ref(toYmd(props.applied.to))
-const view = ref({ y: props.applied.from.getFullYear(), m: props.applied.from.getMonth() })
-const yearStart = ref(props.applied.from.getFullYear() - 5)
+const fromYmd = ref(toYmd(props.applied.from, off.value))
+const toYmdVal = ref(toYmd(props.applied.to, off.value))
+const view = ref({ y: initStart.y, m: initStart.m })
+const yearStart = ref(initStart.y - 5)
 const customLabel = computed(() => {
   if (props.applied.preset !== 'custom') return '自定义'
-  return customTabLabel(props.applied.from, props.applied.to)
+  return customTabLabel(props.applied.from, props.applied.to, off.value)
 })
 
-const todayYmd = computed(() => toYmd(new Date()))
-const maxYear = computed(() => new Date().getFullYear())
+const nowWall = () => wallParts(new Date(), off.value)
+const todayYmd = computed(() => nowWall().ymd)
+const maxYear = computed(() => nowWall().y)
 const viewMonthLabel = computed(() => `${view.value.m + 1}月`)
 const years = computed(() => Array.from({ length: YEAR_SPAN }, (_, i) => yearStart.value + i))
 const canNextMonth = computed(() => {
-  const n = new Date()
-  return (
-    view.value.y < n.getFullYear() ||
-    (view.value.y === n.getFullYear() && view.value.m < n.getMonth())
-  )
+  const n = nowWall()
+  return view.value.y < n.y || (view.value.y === n.y && view.value.m < n.m)
 })
 const canNextHead = computed(() => {
   if (mode.value === 'year') return yearStart.value + YEAR_SPAN - 1 < maxYear.value
@@ -59,20 +61,20 @@ const rangeEnds = computed(() => {
 })
 const cells = computed(() => {
   const { y, m } = view.value
-  const firstDow = (new Date(y, m, 1).getDay() + 6) % 7
-  const dim = new Date(y, m + 1, 0).getDate()
+  const firstDow = (new Date(Date.UTC(y, m, 1)).getUTCDay() + 6) % 7
+  const dim = new Date(Date.UTC(y, m + 1, 0)).getUTCDate()
   const count = Math.ceil((firstDow + dim) / 7) * 7
   const origin = 1 - firstDow
   const today = todayYmd.value
   const { lo, hi } = rangeEnds.value
   const out = []
   for (let i = 0; i < count; i++) {
-    const d = new Date(y, m, origin + i)
-    const ymd = toYmd(d)
+    const d = new Date(Date.UTC(y, m, origin + i))
+    const ymd = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
     out.push({
       ymd,
-      day: d.getDate(),
-      inMonth: d.getMonth() === m,
+      day: d.getUTCDate(),
+      inMonth: d.getUTCMonth() === m,
       disabled: ymd > today,
       today: ymd === today,
       bound: ymd === lo || ymd === hi,
@@ -83,15 +85,20 @@ const cells = computed(() => {
 })
 
 function syncView(ymd: string) {
-  const d = parseYmd(ymd)
-  if (!d) return
-  view.value = { y: d.getFullYear(), m: d.getMonth() }
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd)
+  if (!m) return
+  view.value = { y: Number(m[1]), m: Number(m[2]) - 1 }
 }
 
 function syncDates(from: Date, to: Date) {
-  fromYmd.value = toYmd(from)
-  toYmdVal.value = toYmd(to)
+  fromYmd.value = toYmd(from, off.value)
+  toYmdVal.value = toYmd(to, off.value)
 }
+
+watch([() => props.applied, off], ([next]) => {
+  preset.value = next.preset
+  syncDates(next.from, next.to)
+})
 
 function applyRange(r: AppliedRange) {
   preset.value = r.preset
@@ -111,12 +118,12 @@ function selectPreset(id: PresetId) {
     }
     return
   }
-  const { from, to } = resolvePreset(id)
+  const { from, to } = resolvePreset(id, new Date(), off.value)
   applyRange({ from, to, preset: id })
 }
 
 function applyCustom() {
-  const { from, to } = resolveCustom(fromYmd.value, toYmdVal.value)
+  const { from, to } = resolveCustom(fromYmd.value, toYmdVal.value, new Date(), off.value)
   applyRange({ from, to, preset: 'custom' })
 }
 
@@ -132,16 +139,16 @@ function syncYearPage() {
 }
 
 function clampView(y: number, m: number): { y: number; m: number } {
-  const n = new Date()
-  if (y > n.getFullYear()) return { y: n.getFullYear(), m: n.getMonth() }
-  if (y === n.getFullYear() && m > n.getMonth()) return { y, m: n.getMonth() }
+  const n = nowWall()
+  if (y > n.y) return { y: n.y, m: n.m }
+  if (y === n.y && m > n.m) return { y, m: n.m }
   return { y, m }
 }
 
 function shiftMonth(delta: number) {
   if (delta > 0 && !canNextMonth.value) return
-  const d = new Date(view.value.y, view.value.m + delta, 1)
-  view.value = clampView(d.getFullYear(), d.getMonth())
+  const d = new Date(Date.UTC(view.value.y, view.value.m + delta, 1))
+  view.value = clampView(d.getUTCFullYear(), d.getUTCMonth())
 }
 
 function shiftHead(delta: number) {
@@ -170,7 +177,7 @@ function toggleMonth() {
 }
 
 function snapActiveToFirstOfView() {
-  const ymd = firstOfMonthYmd(view.value.y, view.value.m)
+  const ymd = firstOfMonthYmd(view.value.y, view.value.m, new Date(), off.value)
   if (picker.value === 'from') fromYmd.value = ymd
   else toYmdVal.value = ymd
 }
@@ -190,27 +197,23 @@ function pickMonth(m: number) {
 }
 
 function monthDisabled(m: number): boolean {
-  const n = new Date()
-  return view.value.y === n.getFullYear() && m > n.getMonth()
+  const n = nowWall()
+  return view.value.y === n.y && m > n.m
 }
 
 function pickDay(ymd: string, disabled: boolean) {
   if (disabled) return
   if (picker.value === 'from') fromYmd.value = ymd
   else toYmdVal.value = ymd
-  const d = parseYmd(ymd)
-  if (d && d.getMonth() !== view.value.m) {
-    view.value = { y: d.getFullYear(), m: d.getMonth() }
-  }
+  syncView(ymd)
 }
 
 function goToday() {
-  const n = new Date()
-  const ymd = toYmd(n)
-  view.value = { y: n.getFullYear(), m: n.getMonth() }
+  const n = nowWall()
+  view.value = { y: n.y, m: n.m }
   mode.value = 'day'
-  if (picker.value === 'to') toYmdVal.value = ymd
-  else fromYmd.value = ymd
+  if (picker.value === 'to') toYmdVal.value = n.ymd
+  else fromYmd.value = n.ymd
 }
 
 function isActive(id: PresetId): boolean {

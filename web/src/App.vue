@@ -19,7 +19,15 @@ import SessionList from './components/SessionList.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import TimeRangeBar from './components/TimeRangeBar.vue'
 import TrendChart from './components/TrendChart.vue'
-import { liveRange, loadStoredRange, presetLabel, saveStoredRange, type AppliedRange } from './timeRange'
+import { TZ_KEY, normalizeDisplayTz, tzOffsetMinutes, type DisplayTz } from './format'
+import {
+  liveRange,
+  loadStoredRange,
+  presetLabel,
+  reanchorRange,
+  saveStoredRange,
+  type AppliedRange,
+} from './timeRange'
 
 type Page = 'dash' | 'cursor' | 'settings'
 const POLL_MS = 15_000
@@ -41,16 +49,26 @@ function readHide(): boolean {
   }
 }
 
+function readTz(): DisplayTz {
+  try {
+    return normalizeDisplayTz(localStorage.getItem(TZ_KEY))
+  } catch {
+    return 'CST'
+  }
+}
+
 const page = ref<Page>(pageFromPath())
 const host = ref('all')
 const source = ref('')
 const model = ref('')
 const project = ref('')
 const hideProjects = ref(readHide())
+const displayTz = ref<DisplayTz>(readTz())
+const tzOffset = computed(() => tzOffsetMinutes(displayTz.value))
 const err = ref('')
 const loading = ref(false)
 
-const applied = ref<AppliedRange>(loadStoredRange())
+const applied = ref<AppliedRange>(loadStoredRange(new Date(), tzOffset.value))
 
 const summary = ref<Summary | null>(null)
 const trend = ref<UsageSeries | null>(null)
@@ -64,14 +82,16 @@ const options = ref<{ sources: string[]; models: string[]; projects: string[] }>
   projects: [],
 })
 
-const rangeLabel = computed(() => presetLabel(applied.value.preset, applied.value.from, applied.value.to))
+const rangeLabel = computed(() =>
+  presetLabel(applied.value.preset, applied.value.from, applied.value.to, tzOffset.value),
+)
 // Polling must not reset a zoomed chart; only explicit range/filter changes do.
 const trendViewKey = computed(() => JSON.stringify([
   applied.value, host.value, source.value, model.value, project.value, hideProjects.value,
 ]))
 
 const query = computed(() => {
-  const range = liveRange(applied.value)
+  const range = liveRange(applied.value, new Date(), tzOffset.value)
   return {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
@@ -156,7 +176,7 @@ function onVisibility() {
 
 function onRangeApply(r: AppliedRange) {
   applied.value = r
-  saveStoredRange(r)
+  saveStoredRange(r, tzOffset.value)
 }
 
 function go(next: Page) {
@@ -168,6 +188,17 @@ function go(next: Page) {
 function onPop() {
   page.value = pageFromPath()
 }
+
+watch(displayTz, (next, prev) => {
+  try {
+    localStorage.setItem(TZ_KEY, next)
+  } catch {
+    /* ignore quota */
+  }
+  const reanchored = reanchorRange(applied.value, tzOffsetMinutes(prev), tzOffsetMinutes(next))
+  applied.value = reanchored
+  saveStoredRange(reanchored, tzOffsetMinutes(next))
+})
 
 watch(hideProjects, (v) => {
   try {
@@ -229,7 +260,7 @@ function hostLabel(hostId: string, hostname: string): string {
 
     <template v-if="page === 'dash'">
       <div class="toolbar">
-        <TimeRangeBar :applied="applied" @apply="onRangeApply" />
+        <TimeRangeBar :applied="applied" :offset-min="tzOffset" @apply="onRangeApply" />
         <div class="filter-pills">
           <FilterPill v-model="source" label="工具" :options="sourceOpts">
             <svg viewBox="0 0 16 16">
@@ -259,8 +290,8 @@ function hostLabel(hostId: string, hostname: string): string {
 
       <KpiRow v-if="summary" :summary="summary" :loading="loading" />
       <section class="grid">
-        <TrendChart :series="trend" :range-label="rangeLabel" :reset-key="trendViewKey" />
-        <Heatmap :cells="activity" />
+        <TrendChart :series="trend" :range-label="rangeLabel" :reset-key="trendViewKey" :tz="displayTz" />
+        <Heatmap :cells="activity" :tz="displayTz" />
       </section>
       <section class="donuts">
         <DonutCard title="终端分布" :items="distributions.host" :labels="hostLabels" />
@@ -268,16 +299,18 @@ function hostLabel(hostId: string, hostname: string): string {
         <DonutCard title="模型分布" :items="distributions.model" show-pricing />
         <DonutCard title="项目分布" :items="distributions.project" />
       </section>
-      <SessionList :sessions="sessions" :hosts="hosts" />
+      <SessionList :sessions="sessions" :tz="displayTz" />
     </template>
 
-    <CursorAccountsPage v-else-if="page === 'cursor'" />
+    <CursorAccountsPage v-else-if="page === 'cursor'" :tz="displayTz" />
 
     <SettingsPage
       v-else
       :hide-projects="hideProjects"
+      :tz="displayTz"
       :hosts="hosts"
       @update:hide-projects="hideProjects = $event"
+      @update:tz="displayTz = $event"
       @changed="refresh"
     />
   </div>

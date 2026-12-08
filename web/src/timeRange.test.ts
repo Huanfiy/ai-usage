@@ -7,7 +7,9 @@ import {
   defaultRange,
   firstOfMonthYmd,
   parseStoredRange,
+  reanchorRange,
   resolveCustom,
+  resolvePreset,
   serializeRange,
   toYmd,
 } from './timeRange.ts'
@@ -122,5 +124,22 @@ describe('monthBefore', () => {
   it('日期超出上月天数时钳到上月末', () => {
     assert.equal(monthBefore(new Date('2026-03-31T08:00:00Z')).toISOString(), '2026-02-28T08:00:00.000Z')
     assert.equal(monthBefore(new Date('2028-03-31T08:00:00Z')).toISOString(), '2028-02-29T08:00:00.000Z')
+  })
+})
+
+describe('display timezone range anchoring', () => {
+  it('resolves today and custom dates in CST (+480) vs UTC (0)', () => {
+    // 2026-12-07T18:00:00Z → UTC 仍是 12/07，CST 已是 12/08 02:00
+    const t = new Date('2026-12-07T18:00:00Z')
+    assert.equal(resolvePreset('today', t, 0).from.toISOString(), '2026-12-07T00:00:00.000Z')
+    assert.equal(resolvePreset('today', t, 480).from.toISOString(), '2026-12-07T16:00:00.000Z')
+
+    const cstCustom = { ...resolveCustom('2026-12-07', '2026-12-08', t, 480), preset: 'custom' as const }
+    assert.equal(cstCustom.from.toISOString(), '2026-12-06T16:00:00.000Z')
+    assert.equal(cstCustom.to.toISOString(), t.toISOString())
+
+    const reanchored = reanchorRange(cstCustom, 480, 0, t)
+    assert.equal(reanchored.from.toISOString(), '2026-12-07T00:00:00.000Z')
+    assert.equal(reanchored.to.toISOString(), t.toISOString())
   })
 })
