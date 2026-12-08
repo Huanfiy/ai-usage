@@ -25,6 +25,7 @@ pub const SOURCE_CLAUDE_CODE: &str = "claude-code";
 pub const SOURCE_CODEX: &str = "codex";
 pub const SOURCE_GROK: &str = "grok";
 pub const SOURCE_PI: &str = "pi";
+pub const SOURCE_AGY: &str = "agy";
 pub const SOURCE_CURSOR: &str = "cursor";
 
 pub const KNOWN_SOURCES: &[&str] = &[
@@ -32,6 +33,7 @@ pub const KNOWN_SOURCES: &[&str] = &[
     SOURCE_CODEX,
     SOURCE_GROK,
     SOURCE_PI,
+    SOURCE_AGY,
     SOURCE_CURSOR,
 ];
 

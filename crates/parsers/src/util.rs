@@ -306,3 +306,22 @@ pub fn guard_hash(path: &Path, size: u64) -> Option<(String, bool)> {
     let hash = hex::encode(&Sha256::digest(&buf)[..10]);
     Some((hash, ends_nl))
 }
+
+pub fn sqlite_ro_uri(path: &Path, immutable: bool) -> String {
+    let raw = path.to_string_lossy();
+    let mut uri = String::from("file:");
+    for c in raw.chars() {
+        match c {
+            ' ' => uri.push_str("%20"),
+            '#' => uri.push_str("%23"),
+            '?' => uri.push_str("%3F"),
+            _ => uri.push(c),
+        }
+    }
+    if immutable {
+        uri.push_str("?mode=ro&immutable=1");
+    } else {
+        uri.push_str("?mode=ro");
+    }
+    uri
+}

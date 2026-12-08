@@ -1,0 +1,16 @@
+{
+  "conversations": {
+    "agy-main": {
+      "summary": {
+        "ID": "agy-main",
+        "WorkspaceURIs": ["file:///workspace/demo"]
+      }
+    },
+    "agy-fork": {
+      "summary": {
+        "ID": "agy-fork",
+        "WorkspaceURIs": ["file:///workspace/demo"]
+      }
+    }
+  }
+}

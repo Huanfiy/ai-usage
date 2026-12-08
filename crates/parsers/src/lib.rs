@@ -1,4 +1,5 @@
 mod agg;
+mod agy;
 mod cache;
 mod claude;
 mod codex;
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use ai_usage_protocol::{UsageBucket, UsageSession};
 
+pub use agy::AgyAdapter;
 pub use claude::ClaudeCodeAdapter;
 pub use codex::CodexAdapter;
 pub use cursor::{
@@ -41,6 +43,8 @@ pub struct AdapterEnv {
     pub grok_home: Option<PathBuf>,
     pub pi_agent_dir: Option<PathBuf>,
     pub pi_session_dir: Option<PathBuf>,
+    pub agy_home: Option<PathBuf>,
+    pub agy_dirs: Vec<PathBuf>,
     pub cursor_state_db: Option<PathBuf>,
     pub cursor_extra_accounts: Vec<CursorExtraAccount>,
 }
@@ -85,6 +89,7 @@ pub fn default_adapters() -> Vec<Box<dyn UsageAdapter>> {
         Box::new(CodexAdapter),
         Box::new(GrokAdapter),
         Box::new(PiAdapter),
+        Box::new(AgyAdapter),
         Box::new(CursorAdapter),
     ]
 }

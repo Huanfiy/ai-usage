@@ -400,19 +400,18 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn pi_buckets_and_sessions_are_machine_scoped_and_idempotent() {
+    fn assert_machine_source_idempotent(source: &str) {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.sqlite")).unwrap();
         db.with(|c| {
             let mut bucket = sample_bucket(100);
-            bucket.source = ai_usage_protocol::SOURCE_PI.into();
+            bucket.source = source.into();
             bucket.output_tokens = 30;
             bucket.cache_read_input_tokens = 50;
             bucket.cache_creation_input_tokens = 20;
             bucket.reasoning_output_tokens = 10;
             let session: UsageSession = serde_json::from_value(serde_json::json!({
-                "source": "pi", "project": "demo", "session_hash": "pi-session",
+                "source": source, "project": "demo", "session_hash": format!("{source}-session"),
                 "first_message_at": "2026-01-15T10:00:00Z",
                 "last_message_at": "2026-01-15T10:01:00Z",
                 "message_count": 2, "user_message_count": 1,
@@ -437,19 +436,126 @@ mod tests {
             }
             for table in ["usage_buckets", "usage_sessions"] {
                 let (rows, tokens, reasoning): (i64, i64, i64) = c.query_row(
-                    &format!("SELECT COUNT(*), SUM(total_tokens), SUM(reasoning_output_tokens) FROM {table} WHERE host_id = 'host1' AND source = 'pi'"),
-                    [],
+                    &format!("SELECT COUNT(*), SUM(total_tokens), SUM(reasoning_output_tokens) FROM {table} WHERE host_id = 'host1' AND source = ?1"),
+                    [source],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
                 assert_eq!((rows, tokens, reasoning), (1, 210, 10));
             }
             ingest(c, "host2", "b", None, None, req)?;
             let hosts: i64 = c.query_row(
-                "SELECT COUNT(DISTINCT host_id) FROM usage_buckets WHERE source = 'pi'",
+                "SELECT COUNT(DISTINCT host_id) FROM usage_buckets WHERE source = ?1",
+                [source],
+                |r| r.get(0),
+            )?;
+            assert_eq!(hosts, 2, "{source} is machine-scoped, not Cursor account-scoped");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pi_buckets_and_sessions_are_machine_scoped_and_idempotent() {
+        assert_machine_source_idempotent(ai_usage_protocol::SOURCE_PI);
+    }
+
+    #[test]
+    fn agy_buckets_and_sessions_are_machine_scoped_and_idempotent() {
+        assert_machine_source_idempotent(ai_usage_protocol::SOURCE_AGY);
+    }
+
+    #[test]
+    fn agy_two_round_late_metadata_does_not_double_count_in_dash() {
+        use ai_usage_parsers::{AgyAdapter, ParseCtx, UsageAdapter};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let root = home.join(".gemini/antigravity-cli");
+        let log_path = root.join("brain/conv-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        let line1 = serde_json::json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-01-15T10:01:00Z",
+            "model": "gemini-4-hydrogen-xhigh",
+            "input_tokens": 100,
+            "cache_read_tokens": 0,
+            "output_tokens": 0
+        });
+        std::fs::write(&log_path, format!("{line1}\n")).unwrap();
+
+        let mut ctx = ParseCtx::new(home, tmp.path().join("cache"));
+        ctx.env.agy_home = Some(root.clone());
+
+        let db = Db::open(&tmp.path().join("dash.sqlite")).unwrap();
+        let r1 = AgyAdapter.parse(&ctx);
+        assert!(r1.warnings.is_empty());
+        db.with(|c| {
+            let req = IngestRequest {
+                schema_version: 1,
+                hostname: Some("h".into()),
+                agent_version: None,
+                timezone: None,
+                buckets: r1.buckets,
+                sessions: r1.sessions,
+                cursor_accounts: vec![],
+            };
+            ingest(c, "host1", "h", None, None, req)
+        })
+        .unwrap();
+
+        // Round 2: metadata arrives and a second turn is appended.
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        std::fs::write(
+            root.join("cache/conversation_metadata.json"),
+            serde_json::json!({
+                "conversations": {
+                    "conv-1": { "summary": { "WorkspaceURIs": ["file:///work/demo"] } }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let line2 = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-01-15T10:02:00Z",
+            "model": "gemini-4-hydrogen-xhigh",
+            "input_tokens": 50,
+            "cache_read_tokens": 0,
+            "output_tokens": 0
+        });
+        let existing = std::fs::read_to_string(&log_path).unwrap();
+        std::fs::write(&log_path, format!("{existing}{line2}\n")).unwrap();
+
+        let r2 = AgyAdapter.parse(&ctx);
+        assert!(r2.warnings.is_empty());
+        db.with(|c| {
+            let req = IngestRequest {
+                schema_version: 1,
+                hostname: Some("h".into()),
+                agent_version: None,
+                timezone: None,
+                buckets: r2.buckets,
+                sessions: r2.sessions,
+                cursor_accounts: vec![],
+            };
+            ingest(c, "host1", "h", None, None, req)?;
+            let bucket_sum: i64 = c.query_row(
+                "SELECT SUM(total_tokens) FROM usage_buckets WHERE host_id = 'host1' AND source = 'agy'",
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(hosts, 2, "Pi is machine-scoped, not Cursor account-scoped");
+            let sess_sum: i64 = c.query_row(
+                "SELECT SUM(total_tokens) FROM usage_sessions WHERE host_id = 'host1' AND source = 'agy'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(bucket_sum, 150);
+            assert_eq!(sess_sum, 150);
             Ok(())
         })
         .unwrap();

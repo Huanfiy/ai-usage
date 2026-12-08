@@ -48,7 +48,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 ## 说明
 
-**采集源**：Claude Code、Codex、Grok、Pi、Cursor。Cursor 按账号幂等，不按机器累加。计入边界见 [docs/design/parser-boundaries.md](docs/design/parser-boundaries.md)。
+**采集源**：Claude Code、Codex、Grok、Pi、Agy、Cursor。Cursor 按账号幂等，不按机器累加。计入边界见 [docs/design/parser-boundaries.md](docs/design/parser-boundaries.md)。
 
 **自身文件**：只走 XDG（`~/.config/ai-usage`、`~/.local/share/ai-usage`），可用 `--config` / `--data-dir` 改。不写 `~/.claude`、`~/.codex` 等工具目录。
 
@@ -65,7 +65,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 ## 现状与后续
 
 - [x] Linux x86_64 musl 发布
-- [x] Claude Code / Codex / Grok / Pi / Cursor
+- [x] Claude Code / Codex / Grok / Pi / Agy / Cursor
 - [ ] macOS / Windows / aarch64 发布
 - [ ] 贡献指南与 Issue 模板
 - [ ] SECURITY.md

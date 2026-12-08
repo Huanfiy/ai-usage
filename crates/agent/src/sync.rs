@@ -18,12 +18,13 @@ use crate::state::SyncState;
 
 const PARSER_CONCURRENCY: usize = 4;
 
-pub fn local_source_ids() -> [&'static str; 4] {
+pub fn local_source_ids() -> [&'static str; 5] {
     [
         ai_usage_protocol::SOURCE_CLAUDE_CODE,
         ai_usage_protocol::SOURCE_CODEX,
         ai_usage_protocol::SOURCE_GROK,
         ai_usage_protocol::SOURCE_PI,
+        ai_usage_protocol::SOURCE_AGY,
     ]
 }
 
@@ -653,7 +654,7 @@ mod tests {
     use crate::config::AgentConfig;
 
     #[test]
-    fn local_tier_includes_pi_and_all_registered_machine_sources() {
+    fn local_tier_includes_all_registered_machine_sources() {
         let local = local_source_ids();
         let adapters: Vec<_> = default_adapters()
             .into_iter()
@@ -666,12 +667,18 @@ mod tests {
         let home = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/home");
         let mut ctx = ParseCtx::new(home, tmp.path().to_path_buf());
         ctx.env.pi_session_dir = Some(ctx.home.join(".pi/agent/sessions"));
+        ctx.env.agy_home = Some(ctx.home.join(".gemini/antigravity-cli"));
         let parsed = parse_adapters(&ctx, &adapters, PARSER_CONCURRENCY);
         let (_, pi) = parsed.iter().find(|(id, _)| id == "pi").unwrap();
         assert!(!pi.skipped);
         assert!(pi.warnings.is_empty(), "{:?}", pi.warnings);
         assert_eq!(pi.buckets.len(), 3);
         assert_eq!(pi.sessions.len(), 2);
+        let (_, agy) = parsed.iter().find(|(id, _)| id == "agy").unwrap();
+        assert!(!agy.skipped);
+        assert!(agy.warnings.is_empty(), "{:?}", agy.warnings);
+        assert_eq!(agy.buckets.len(), 3);
+        assert_eq!(agy.sessions.len(), 3);
     }
 
     #[test]

@@ -29,28 +29,15 @@ pub fn read_auth(path: &Path) -> Result<Option<LocalAuth>, rusqlite::Error> {
     }))
 }
 
+use crate::util::sqlite_ro_uri;
+
 fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
-        sqlite_ro_uri(path),
+        sqlite_ro_uri(path, false),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
     conn.busy_timeout(Duration::from_secs(8))?;
     Ok(conn)
-}
-
-fn sqlite_ro_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let mut uri = String::from("file:");
-    for c in raw.chars() {
-        match c {
-            ' ' => uri.push_str("%20"),
-            '#' => uri.push_str("%23"),
-            '?' => uri.push_str("%3F"),
-            _ => uri.push(c),
-        }
-    }
-    uri.push_str("?mode=ro");
-    uri
 }
 
 fn read_item(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {

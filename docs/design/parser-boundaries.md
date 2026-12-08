@@ -20,7 +20,7 @@
 
 `cache_read` 与 `cache_creation` 必须分字段保留。Anthropic `cache_creation` 约基价 1.25×、`cache_read` 约 0.1×，单价差 12.5 倍，折进 `input` 后费用无法回补。Codex 无 `cache_creation`，该字段为 0。`total_tokens` 为五项之和（含 `cache_read` / `cache_creation`）。
 
-桶时间按 UTC 半小时对齐。Claude / Codex / Grok / Pi 的主机身份由 ingest token 派生，不进入解析维度。Cursor 是账号级源：解析器带上 `account_hash`，ingest 改写为 `acct:<hash>`。
+桶时间按 UTC 半小时对齐。Claude / Codex / Grok / Pi / Agy 的主机身份由 ingest token 派生，不进入解析维度。Cursor 是账号级源：解析器带上 `account_hash`，ingest 改写为 `acct:<hash>`。
 
 ## 已接入源
 
@@ -72,6 +72,18 @@
 
 **不做**：跨文件 replay / 子 agent 对齐，不拆分 fork 的复制段与自身增量，不安装 hook，不拦截网络请求；因此不保证与 Pi `/session` 的汇总完全相同。
 
+### Agy（`agy`）
+
+**扫描根**：默认扫描 `~/.gemini/antigravity-cli`、`~/.gemini/antigravity`、`~/.gemini/antigravity-ide` 及 `~/.gemini/antigravity-*` 中含 `brain/` 子目录的根；`AGY_HOME` 单独覆盖扫描根，未处于 agent 子进程内（无 `ANTIGRAVITY_AGENT`）时的 `ANTIGRAVITY_APP_DATA_DIR` 补充为扫描根。`AdapterEnv` 显式路径（`agy_dirs` / `agy_home`）优先于进程环境。读取各根 `brain/<conversation_id>/.system_generated/logs/transcript.jsonl`，同一 `conversation_id` 在多根下按体积、mtime 取最完整一份。
+
+**项目归属**：按根只读读取 `cache/conversation_metadata.json`（`summary.WorkspaceURIs`）与 `history.jsonl`；仅当 `conversation_summaries.db` 不存在 `-wal` / `-shm`（已干净关闭）时才以 `immutable=1` 只读打开，活跃数据库直接跳过以免 SQLite read-mark 写 `-shm`；未在索引登记的子 agent 沿 `parent_conversation_id` 或 `SYSTEM_MESSAGE` 的 `sender=<parent>` 继承父对话项目，其余记 `unknown`。`file://` URI 按 UTF-8 解码并始终取目录名，裸路径不经 URI 解码；每条记录的项目归属在首次尾读解析时按当时的可用元数据固化，不因后续元数据出现回写已缓存历史，避免同一用量跨 `project` 维度重复入账。
+
+**计入**：遍历 `transcript.jsonl`（与 `transcript_full.jsonl` 用量字段等价，只读前者以避开截断前的大字段），按行尾 `\n` 增量尾读并做前缀 hash 校验。仅从 `PLANNER_RESPONSE` 提取用量：`input_tokens` / `output_tokens` / `cache_read_tokens` 分别映射 input / output / cache_read（`input_tokens` 已不含缓存，不再扣除）；可选字段 `cache_creation_tokens` / `cache_write_tokens` 映射 `cache_creation`，可选字段 `reasoning_tokens` / `thinking_tokens` 按 `0..output` 从 output 中扣除并分字段保留，缺省均为 0；`total` 按归一化五项重算。`DONE` / `CANCELED` 等非零用量计入，`RUNNING` / `PENDING` 与全零用量不出桶。模型取 `model`，缺省记 `unknown`。以 `(type, step_index, created_at)` 去重并保留较大用量：同时间戳重复落盘只计一次，`/rewind` 回退重跑因时间戳不同保留每次真实调用。子 agent 与 Swarm 成员各自独立落盘且不与父对话重复，全部计入。Session 消息数与时间取 `USER_INPUT` / `PLANNER_RESPONSE` / `GENERIC`（不计 `SYSTEM_MESSAGE` / `ERROR_MESSAGE`）。
+
+**不计 token、仍出 session**：去除 `<SYSTEM_MESSAGE>` 外壳后、排除 `[Message]` 子 agent 正文的分支通知（`<fork_notice>\nThis conversation was branched from a previous conversation` 或 `Branched from conversation \`` 开头）整文件不计 token，避免把随轨迹复制的父对话历史重复计入；仍保留会话时间与消息数。因 `transcript.jsonl` 无文件头级分支标记，若分支标记晚于复制历史落盘并跨越采集周期，先前的复制段无法从看板撤回，本阶段不为此引入跨文件索引或内部 protobuf 解析。
+
+**不做**：解析 `conversations/*.db` 内部 protobuf `gen_metadata`、跨文件拆分 fork 复制段与新增段、读取正文估算 token。完整行损坏时跳过并告警，未换行的末尾记录留待下一轮；文件截断、重写或缓存版本变更后重算。
+
 ### Cursor（`cursor`）
 
 **扫描根**：本机 Cursor user-data 里的 `state.vscdb`（Linux `$XDG_CONFIG_HOME/Cursor/User/globalStorage/state.vscdb` 或 `~/.config/Cursor/…`；macOS Application Support；Windows `%APPDATA%\Cursor`）。可用 `CURSOR_STATE_DB_PATH` 覆盖。有该文件即视为已安装。只读打开，只取 `cursorAuth/accessToken` 与 `cursorAuth/cachedEmail`，禁止拷贝整库，禁止写回。
@@ -99,5 +111,6 @@
 | Grok subagent 不计 token | 父会话 `turn_completed.usage` 不再聚合子用量，跳过子目录会漏计 |
 | Grok `.cwd` | 出现 summary 无 cwd、且 group 目录带 `.cwd` 的真实会话 |
 | Pi 派生会话 / 工具 usage 不计 token | 存在可证明不重复的单文件增量标记或工具用量归属，且这部分成为用量主体 |
+| Agy fork 派生对话不计 token | 存在可靠单文件边界可证明不包含父对话复制步骤，且分支后增量成为用量主体 |
 
 重开后删除或改写本节对应行，不另留「已过时」段落。

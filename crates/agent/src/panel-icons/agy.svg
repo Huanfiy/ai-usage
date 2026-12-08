@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="agy" x1="4" y1="3" x2="20" y2="21" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#60a5fa"/>
+      <stop offset="1" stop-color="#3ee0b3"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#agy)" fill-rule="evenodd" clip-rule="evenodd" d="M12 2.5 4.2 20.5h3.1l1.7-4.1h6l1.7 4.1h3.1L12 2.5Zm0 6.1 2 5h-4l2-5Z"/>
+</svg>
