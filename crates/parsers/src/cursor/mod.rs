@@ -530,7 +530,14 @@ mod tests {
     fn report_since_is_fixed_cutoff() {
         let dir = tempfile::tempdir().unwrap();
         let token = jwt::fake_jwt("user_since", "s@x.com");
-        let csv = fixture_csv();
+        // 显式带 UTC 时区，避免测试依赖运行机器本地时区
+        let csv = concat!(
+            "Date,Kind,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Cost\n",
+            "2026-01-15T10:17:00Z,Chat,\"composer, experimental\",100,15,250,33,Included\n",
+            "2026-01-15T10:45:00Z,Chat,composer-1,0,80,0,20,$1.23\n",
+            "2026-01-15T11:00:00Z,Chat,composer-1,0,0,0,0,Included\n",
+        )
+        .to_string();
         let mk_ctx = |since: Option<chrono::DateTime<chrono::Utc>>| ParseCtx {
             home: dir.path().to_path_buf(),
             cache_dir: dir.path().join("cache"),
