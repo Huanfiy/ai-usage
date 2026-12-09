@@ -8,19 +8,22 @@ use ai_usage_protocol::{
     JoinCreated, JoinPollResponse, JoinRequest, JoinStatus, JOIN_IP_LIMIT, JOIN_PENDING_MAX,
     JOIN_TTL_SECS,
 };
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use rand::{Rng, RngCore};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{Read, Write};
 
 use crate::config::DashConfig;
 use crate::db::{self, Db};
@@ -47,6 +50,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/ingest", post(ingest))
+        .route("/v1/dashboard", get(dashboard))
+        .route("/v1/calendar", get(calendar))
         .route("/v1/summary", get(summary))
         .route("/v1/series", get(series))
         .route("/v1/breakdown", get(breakdown))
@@ -76,6 +81,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tokens", get(list_tokens))
         .route("/v1/tokens/{host_id}", delete(revoke_token))
         .fallback(static_handler)
+        .layer(middleware::from_fn(gzip_response))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state)
 }
@@ -142,6 +148,10 @@ struct CommonQuery {
     by: Option<String>,
     limit: Option<i64>,
     hide_projects: Option<bool>,
+    daily: Option<bool>,
+    calendar: Option<bool>,
+    days: Option<i64>,
+    tz_offset: Option<i32>,
 }
 
 fn filter_from(st: &AppState, q: &CommonQuery) -> QueryFilter {
@@ -154,6 +164,59 @@ fn filter_from(st: &AppState, q: &CommonQuery) -> QueryFilter {
         q.project.clone(),
         q.hide_projects.unwrap_or(st.config.hide_projects),
     )
+    .with_tz_offset(q.tz_offset)
+}
+
+async fn run_blocking<T, F>(f: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)
+}
+
+async fn dashboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_ui(&st, &headers)?;
+    let f = filter_from(&st, &q);
+    let opts = query::DashboardOpts {
+        session_limit: q.limit.unwrap_or(200).clamp(1, 500),
+        force_daily: q.daily,
+        include_calendar: q.calendar.unwrap_or(true),
+        calendar_days: q.days.unwrap_or(365),
+    };
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::dashboard(c, &book, &f, opts))
+    })
+    .await?;
+    Ok(Json(serde_json::to_value(out).unwrap()))
+}
+
+async fn calendar(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CommonQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_ui(&st, &headers)?;
+    let f = filter_from(&st, &q);
+    let days = q.days.unwrap_or(365);
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::calendar(c, &book, &f, days))
+    })
+    .await?;
+    Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
 async fn summary(
@@ -163,11 +226,13 @@ async fn summary(
 ) -> Result<Json<Value>, ApiError> {
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
-    let book = st.pricing.read().unwrap();
-    let out = st
-        .db
-        .with(|c| query::summary(c, &book, &f))
-        .map_err(ApiError::internal)?;
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::summary(c, &book, &f))
+    })
+    .await?;
     Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
@@ -178,11 +243,20 @@ async fn series(
 ) -> Result<Json<Value>, ApiError> {
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
-    let book = st.pricing.read().unwrap();
-    let out = st
-        .db
-        .with(|c| query::series(c, &book, &f))
-        .map_err(ApiError::internal)?;
+    let force_daily = q.daily.unwrap_or(false);
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| {
+            if force_daily {
+                query::series_daily(c, &book, &f)
+            } else {
+                query::series(c, &book, &f)
+            }
+        })
+    })
+    .await?;
     Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
@@ -194,11 +268,13 @@ async fn breakdown(
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
     let by = q.by.clone().unwrap_or_else(|| "tool".into());
-    let book = st.pricing.read().unwrap();
-    let out = st
-        .db
-        .with(|c| query::breakdown(c, &book, &f, &by))
-        .map_err(ApiError::internal)?;
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::breakdown(c, &book, &f, &by))
+    })
+    .await?;
     Ok(Json(json!({ "items": out })))
 }
 
@@ -209,11 +285,13 @@ async fn distributions(
 ) -> Result<Json<Value>, ApiError> {
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
-    let book = st.pricing.read().unwrap();
-    let out = st
-        .db
-        .with(|c| query::distributions(c, &book, &f))
-        .map_err(ApiError::internal)?;
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::distributions(c, &book, &f))
+    })
+    .await?;
     Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
@@ -224,11 +302,13 @@ async fn activity(
 ) -> Result<Json<Value>, ApiError> {
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
-    let book = st.pricing.read().unwrap();
-    let out = st
-        .db
-        .with(|c| query::activity(c, &book, &f))
-        .map_err(ApiError::internal)?;
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::activity(c, &book, &f))
+    })
+    .await?;
     Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
@@ -240,10 +320,8 @@ async fn sessions(
     require_ui(&st, &headers)?;
     let f = filter_from(&st, &q);
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    let out = st
-        .db
-        .with(|c| query::sessions(c, &f, limit))
-        .map_err(ApiError::internal)?;
+    let db = st.db.clone();
+    let out = run_blocking(move || db.with(|c| query::sessions(c, &f, limit))).await?;
     Ok(Json(json!({ "items": out })))
 }
 
@@ -704,6 +782,53 @@ fn require_ui(st: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
+async fn gzip_response(req: Request, next: Next) -> Response {
+    let accepts_gzip = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+    let resp = next.run(req).await;
+    if !accepts_gzip || resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let compressible = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/json")
+                || ct.starts_with("text/")
+                || ct.contains("javascript")
+                || ct.contains("svg")
+        });
+    if !compressible {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if bytes.len() < 512 {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let mut enc = GzEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::fast());
+    if enc.write_all(&bytes).is_err() {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Ok(gz) = enc.finish() else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts
+        .headers
+        .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    parts
+        .headers
+        .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    Response::from_parts(parts, Body::from(gz))
+}
+
 fn decode_body(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, String> {
     let enc = headers
         .get(header::CONTENT_ENCODING)
@@ -1056,5 +1181,33 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn dashboard_route_and_gzip_compression() {
+        let (app, _dir) = app();
+        let req = Request::builder()
+            .uri("/v1/dashboard?from=2026-01-01T00:00:00Z&to=2026-01-31T00:00:00Z")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let raw = resp.into_body().collect().await.unwrap().to_bytes();
+        let mut dec = GzDecoder::new(raw.as_ref());
+        let mut json_str = String::new();
+        dec.read_to_string(&mut json_str).unwrap();
+        let body: Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(body["series"]["interval_seconds"], 86400);
+        assert_eq!(body["series"]["points"].as_array().unwrap().len(), 30);
+        assert_eq!(body["activity"]["cells"].as_array().unwrap().len(), 168);
+        assert!(body["prev_summary"].is_object());
+        assert!(body["calendar"]["days"].is_array());
     }
 }

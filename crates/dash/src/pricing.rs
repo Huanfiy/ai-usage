@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::RwLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ pub struct PriceBookFile {
     pub models: HashMap<String, ModelPrice>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelPrice {
     #[serde(default)]
     pub input: f64,
@@ -30,12 +31,52 @@ pub struct ModelPrice {
     pub reasoning: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+impl ModelPrice {
+    pub fn cost_usd(self, tokens: TokenSlice) -> f64 {
+        let cache_read = self.cache_read.unwrap_or(self.input * 0.1);
+        let cache_write = self.cache_write.unwrap_or(self.input * 1.25);
+        let reasoning = self.reasoning.unwrap_or(self.output);
+        tokens.input as f64 * self.input
+            + tokens.output as f64 * self.output
+            + tokens.cache_read as f64 * cache_read
+            + tokens.cache_write as f64 * cache_write
+            + tokens.reasoning as f64 * reasoning
+    }
+
+    /// Net USD saved by prompt caching compared to billing cached input at base input rate.
+    pub fn cache_savings_usd(self, tokens: TokenSlice) -> f64 {
+        if self.input <= 0.0 || (tokens.cache_read == 0 && tokens.cache_write == 0) {
+            return 0.0;
+        }
+        let cache_read = self.cache_read.unwrap_or(self.input * 0.1);
+        let cache_write = self.cache_write.unwrap_or(self.input * 1.25);
+        tokens.cache_read as f64 * (self.input - cache_read)
+            - tokens.cache_write as f64 * (cache_write - self.input)
+    }
+}
+
+const LOOKUP_CACHE_LIMIT: usize = 4096;
+
+#[derive(Debug)]
 pub struct PriceBook {
     pub updated_at: Option<String>,
     /// Data-dir `pricing.json` was newer than the embedded snapshot and is in effect.
     pub cache_applied: bool,
     index: HashMap<String, ModelPrice>,
+    /// Memoizes raw model slug -> resolved ModelPrice so non-exact prefix scans
+    /// only run once per distinct slug instead of per SQLite row.
+    lookup_cache: RwLock<HashMap<String, Option<ModelPrice>>>,
+}
+
+impl Clone for PriceBook {
+    fn clone(&self) -> Self {
+        Self {
+            updated_at: self.updated_at.clone(),
+            cache_applied: self.cache_applied,
+            index: self.index.clone(),
+            lookup_cache: RwLock::new(HashMap::new()),
+        }
+    }
 }
 
 impl PriceBook {
@@ -73,6 +114,7 @@ impl PriceBook {
             updated_at,
             cache_applied,
             index: build_index(merged),
+            lookup_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -81,7 +123,22 @@ impl PriceBook {
         self.index.len()
     }
 
-    pub fn lookup(&self, model: &str) -> Option<&ModelPrice> {
+    pub fn lookup(&self, model: &str) -> Option<ModelPrice> {
+        if let Ok(cache) = self.lookup_cache.read() {
+            if let Some(&hit) = cache.get(model) {
+                return hit;
+            }
+        }
+        let resolved = self.lookup_uncached(model).copied();
+        if let Ok(mut cache) = self.lookup_cache.write() {
+            if cache.len() < LOOKUP_CACHE_LIMIT {
+                cache.insert(model.to_string(), resolved);
+            }
+        }
+        resolved
+    }
+
+    fn lookup_uncached(&self, model: &str) -> Option<&ModelPrice> {
         let n = normalize_model(model);
         if let Some(p) = self.lookup_exact(&n) {
             return Some(p);
@@ -100,11 +157,11 @@ impl PriceBook {
         let mut best: Option<(&String, &ModelPrice)> = None;
         for (k, v) in &self.index {
             if n.starts_with(k) || k.starts_with(&n) {
-                if best
-                    .as_ref()
-                    .map(|(bk, _)| k.len() > bk.len())
-                    .unwrap_or(true)
-                {
+                let better = match best {
+                    None => true,
+                    Some((bk, _)) => k.len() > bk.len() || (k.len() == bk.len() && k < bk),
+                };
+                if better {
                     best = Some((k, v));
                 }
             }
@@ -120,18 +177,9 @@ impl PriceBook {
             .and_then(|stripped| self.index.get(stripped))
     }
 
+    #[allow(dead_code)]
     pub fn cost_usd(&self, model: &str, tokens: TokenSlice) -> Option<f64> {
-        let p = self.lookup(model)?;
-        let cache_read = p.cache_read.unwrap_or(p.input * 0.1);
-        let cache_write = p.cache_write.unwrap_or(p.input * 1.25);
-        let reasoning = p.reasoning.unwrap_or(p.output);
-        Some(
-            tokens.input as f64 * p.input
-                + tokens.output as f64 * p.output
-                + tokens.cache_read as f64 * cache_read
-                + tokens.cache_write as f64 * cache_write
-                + tokens.reasoning as f64 * reasoning,
-        )
+        Some(self.lookup(model)?.cost_usd(tokens))
     }
 }
 
@@ -167,27 +215,41 @@ fn apply_override(merged: &mut HashMap<String, ModelPrice>, path: &Path) -> Resu
 }
 
 fn build_index(models: HashMap<String, ModelPrice>) -> HashMap<String, ModelPrice> {
-    let mut index: HashMap<String, (u8, ModelPrice)> = HashMap::new();
+    let mut index: HashMap<String, (u8, String, ModelPrice)> = HashMap::new();
     for (key, price) in models {
         let n = normalize_model(&key);
         let rank = key_rank(&key);
-        match index.get(&n) {
-            Some((r, _)) if *r <= rank => {}
-            _ => {
-                index.insert(n, (rank, price));
+        let replace = match index.get(&n) {
+            None => true,
+            Some((prev_rank, prev_key, _)) => {
+                (rank, key.len(), key.as_str()) < (*prev_rank, prev_key.len(), prev_key.as_str())
             }
+        };
+        if replace {
+            index.insert(n, (rank, key, price));
         }
     }
-    index.into_iter().map(|(k, (_, v))| (k, v)).collect()
+    index.into_iter().map(|(k, (_, _, v))| (k, v)).collect()
 }
 
 fn key_rank(key: &str) -> u8 {
-    // Prefer canonical unprefixed keys over azure/bedrock copies.
-    if key.contains('/') || key.contains('.') {
-        2
-    } else {
-        0
+    let lower = key.to_ascii_lowercase();
+    if let Some((prefix, rest)) = lower.split_once('/') {
+        if !rest.contains('/')
+            && matches!(prefix, "openai" | "anthropic" | "google" | "xai" | "gemini")
+        {
+            return 1;
+        }
+        return 2;
     }
+    // Bedrock / regional keys start with a pure-alpha dot prefix like `anthropic.` or `eu.anthropic.`.
+    // Versioned canonical slugs like `gpt-5.4` or `gemini-2.5-pro` have digits/hyphens before `.`.
+    if let Some((head, _)) = lower.split_once('.') {
+        if !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return 2;
+        }
+    }
+    0
 }
 
 /// Cursor CSV slugs include effort (`xhigh`/`high`/…) before the speed tier.
@@ -440,5 +502,48 @@ mod tests {
             serde_json::json!({"models": {"claude-opus-5": {"input": 1.0, "output": 2.0}}});
         std::fs::write(dir.path().join("pricing.json"), undated.to_string()).unwrap();
         assert!(PriceBook::load(dir.path(), None).unwrap().cache_applied);
+    }
+
+    #[test]
+    fn lookup_cache_and_cache_savings_work() {
+        let book = empty_book();
+        let first = book.lookup("claude-opus-5-thinking");
+        let second = book.lookup("claude-opus-5-thinking");
+        assert!(first.is_some());
+        assert_eq!(first, second);
+        let p = first.unwrap();
+        let tokens = TokenSlice {
+            input: 100_000,
+            output: 10_000,
+            cache_read: 1_000_000,
+            cache_write: 100_000,
+            reasoning: 0,
+        };
+        let savings = p.cache_savings_usd(tokens);
+        // cache_read saves 90% of input rate on 1M tokens, cache_write costs +25% on 100K tokens
+        assert!(savings > 0.0);
+        // Unknown models are also memoized as None.
+        assert!(book.lookup("totally-nonexistent-model-xyz").is_none());
+        assert!(book.lookup("totally-nonexistent-model-xyz").is_none());
+    }
+
+    #[test]
+    fn canonical_dotted_models_beat_regional_copies_deterministically() {
+        assert_eq!(key_rank("gpt-5.4"), 0);
+        assert_eq!(key_rank("gemini-2.5-pro"), 0);
+        assert_eq!(key_rank("openai/gpt-5.4"), 1);
+        assert_eq!(key_rank("azure/eu/gpt-5.4"), 2);
+        assert_eq!(key_rank("eu.anthropic.claude-sonnet-4-5-20250929-v1:0"), 2);
+
+        for _ in 0..20 {
+            let book = empty_book();
+            let p = book.lookup("gpt-5.4").unwrap();
+            // Official OpenAI price ($2.50 / 1M), never Azure EU ($2.75 / 1M)
+            assert!(
+                (p.input * 1_000_000.0 - 2.5).abs() < 1e-6,
+                "got {} / 1M",
+                p.input * 1_000_000.0
+            );
+        }
     }
 }
