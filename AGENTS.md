@@ -42,11 +42,18 @@ tmp/               本地产物，不入库
 | `./run.sh dev` | 启动即用即清的隔离 `dash + agent` 沙箱（可加 `--ui` / `agent` / `dash`） |
 | `./run.sh build` | 构建 Web UI 与两端二进制（host gnu，默认 debug） |
 | `./run.sh build musl` | 静态 musl 发布构建，产物在 `target/x86_64-unknown-linux-musl/release/` |
+| `./run.sh deploy dash` | 部署/升级远端看板（默认拉取 GitHub Release；支持 `[tag]` / `--local`） |
+| `./run.sh deploy local` | 更新本机 `~/.local/bin` 二进制并按先 dash 后 agent 重启已启用服务 |
+| `./run.sh deploy pricing` | 拉取最新 LiteLLM 价目表（或指定 JSON 文件）热导入远端看板 |
 | `./run.sh test` | `cargo test --workspace` |
 | `./run.sh agent …` | 采集端 CLI |
 | `./run.sh agent reload` | 编采集端、装入 user service 并重启 |
 | `./run.sh dash …` | 看板 CLI |
 | `./run.sh clean` | 清理构建产物 |
+
+远端部署目标属于运行环境配置，**不得写入仓库**，由环境变量注入：
+- `AI_USAGE_DASH_HOST`（必填）：远端看板 SSH 目标（如 `user@example.com`），用于 `deploy dash` / `deploy pricing`。
+- `AI_USAGE_DASH_URL`（可选）：远端看板公开地址（如 `https://usage.example.com`），用于公网 `/v1/health` 冒烟验证。
 
 ## 索引
 
