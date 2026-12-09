@@ -1,14 +1,25 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import type { ActivityCell } from '../api'
-import { fmtTokens, shiftActivityGrid, type DisplayTz } from '../format'
+import {
+  fmtMetric,
+  fmtTokens,
+  fmtUsd,
+  shiftActivityGrid,
+  type DisplayTz,
+  type Metric,
+} from '../format'
 
-const props = defineProps<{ cells: ActivityCell[]; tz?: DisplayTz }>()
+const props = withDefaults(
+  defineProps<{ cells: ActivityCell[]; tz?: DisplayTz; metric?: Metric }>(),
+  { metric: 'tokens' },
+)
 
 const DAYS = ['日', '一', '二', '三', '四', '五', '六']
 
 const COL_EMPTY = { r: 24, g: 30, b: 39 }
 const COL_MINT = { r: 62, g: 224, b: 179 }
+const COL_AMBER = { r: 232, g: 177, b: 90 }
 
 function hex(c: number): string {
   return Math.round(c).toString(16).padStart(2, '0')
@@ -26,27 +37,6 @@ function mix(
   return `#${hex(r)}${hex(g)}${hex(b)}`
 }
 
-const SCALE_LO = 1e5
-const SCALE_HI = 1e9
-const SCALE_TICKS = [
-  { v: 1e5, label: '100k' },
-  { v: 1e6, label: '1M' },
-  { v: 1e7, label: '10M' },
-  { v: 1e8, label: '100M' },
-  { v: 1e9, label: '1B' },
-] as const
-
-function scaleT(v: number): number {
-  if (v <= 0) return Number.NEGATIVE_INFINITY
-  return (Math.log10(v) - Math.log10(SCALE_LO)) / (Math.log10(SCALE_HI) - Math.log10(SCALE_LO))
-}
-
-function cellFill(v: number): string {
-  if (v <= 0) return mix(COL_EMPTY, COL_EMPTY, 0)
-  const u = Math.min(1, Math.max(0, 0.22 + 0.78 * scaleT(v)))
-  return mix(COL_EMPTY, COL_MINT, u)
-}
-
 const layout = {
   padL: 22,
   padT: 16,
@@ -60,26 +50,63 @@ const step = layout.cell + layout.gap
 const svgW = layout.padL + 24 * step - layout.gap + layout.padR
 const svgH = layout.padT + 7 * step - layout.gap + layout.padB
 
-const grid = computed(() => ({
-  g: shiftActivityGrid(props.cells, props.tz),
-}))
+const tokenGrid = computed(() => shiftActivityGrid(props.cells, props.tz, 'tokens'))
+const costGrid = computed(() => shiftActivityGrid(props.cells, props.tz, 'cost'))
+const activeGrid = computed(() => (props.metric === 'cost' ? costGrid.value : tokenGrid.value))
+
+// Adaptive upper bound using P95 of non-zero cells so single spikes don't wash out normal hours.
+const scaleMax = computed(() => {
+  const vals: number[] = []
+  for (const row of activeGrid.value) {
+    for (const v of row) {
+      if (v > 0) vals.push(v)
+    }
+  }
+  if (!vals.length) return 0
+  vals.sort((a, b) => a - b)
+  const p95 = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.95))]
+  return Math.max(p95, vals[vals.length - 1] * 0.65)
+})
+
+const peakColor = computed(() => (props.metric === 'cost' ? COL_AMBER : COL_MINT))
+
+function cellFill(v: number): string {
+  const hi = scaleMax.value
+  if (v <= 0 || hi <= 0) return mix(COL_EMPTY, COL_EMPTY, 0)
+  // Power curve (sqrt) gives much better visual differentiation across low/mid/high activity.
+  const norm = Math.min(1, Math.sqrt(v / hi))
+  const u = 0.2 + 0.8 * norm
+  return mix(COL_EMPTY, peakColor.value, u)
+}
+
+const scaleTicks = computed(() => {
+  const hi = scaleMax.value
+  if (hi <= 0) return ['0', '—']
+  return [
+    '0',
+    fmtMetric(props.metric, hi * 0.25),
+    fmtMetric(props.metric, hi * 0.5),
+    fmtMetric(props.metric, hi),
+  ]
+})
+
+const scaleCss = computed(() => {
+  const to = peakColor.value
+  const stops = Array.from({ length: 12 }, (_, i) => {
+    const t = i / 11
+    const c = i === 0 ? mix(COL_EMPTY, COL_EMPTY, 0) : mix(COL_EMPTY, to, 0.2 + 0.8 * t)
+    return `${c} ${(t * 100).toFixed(1)}%`
+  })
+  return `linear-gradient(90deg, ${stops.join(', ')})`
+})
 
 const hourLabels = [0, 6, 12, 18]
 const footPad = {
   marginLeft: `${(layout.padL / svgW) * 100}%`,
   marginRight: `${(layout.padR / svgW) * 100}%`,
 }
-const scaleCss = (() => {
-  const n = 24
-  const stops = Array.from({ length: n }, (_, i) => {
-    const t = i / (n - 1)
-    const v = SCALE_LO * 10 ** (t * 4)
-    return `${cellFill(v)} ${(t * 100).toFixed(1)}%`
-  })
-  return `linear-gradient(90deg, ${stops.join(', ')})`
-})()
 
-const hover = ref<{ di: number; hi: number; v: number } | null>(null)
+const hover = ref<{ di: number; hi: number; tokens: number; cost: number } | null>(null)
 const tipPos = ref({ x: 0, y: 0 })
 
 function hourLabel(h: number): string {
@@ -103,7 +130,12 @@ function onMove(ev: MouseEvent) {
     hover.value = null
     return
   }
-  hover.value = { di, hi, v: grid.value.g[di][hi] }
+  hover.value = {
+    di,
+    hi,
+    tokens: tokenGrid.value[di][hi],
+    cost: costGrid.value[di][hi],
+  }
   const sx = rect.width / svgW
   const sy = rect.height / svgH
   tipPos.value = {
@@ -117,14 +149,16 @@ function onMove(ev: MouseEvent) {
   <div class="card heat-card" :class="{ 'is-hover': hover }">
     <div class="card-head">
       <h2>分时活跃</h2>
-      <span class="heat-metric">Token · {{ tz ?? 'CST' }}</span>
+      <span class="heat-metric">
+        {{ metric === 'cost' ? '费用' : 'Token' }} · {{ tz ?? 'CST' }} · 自适应色阶
+      </span>
     </div>
     <div class="heat-body">
       <svg
         class="heat"
         :viewBox="`0 0 ${svgW} ${svgH}`"
         role="img"
-        aria-label="7×24 Token 分时热力图"
+        aria-label="7×24 分时热力图"
         @mousemove="onMove"
         @mouseleave="hover = null"
       >
@@ -148,7 +182,7 @@ function onMove(ev: MouseEvent) {
         >
           {{ d }}
         </text>
-        <g v-for="(row, di) in grid.g" :key="'r' + di">
+        <g v-for="(row, di) in activeGrid" :key="'r' + di">
           <rect
             v-for="(v, hi) in row"
             :key="di + '-' + hi"
@@ -166,13 +200,14 @@ function onMove(ev: MouseEvent) {
         <div class="heat-scale-col">
           <span class="heat-scale" :style="{ background: scaleCss }" aria-hidden="true" />
           <div class="heat-ticks">
-            <span v-for="tick in SCALE_TICKS" :key="tick.label">{{ tick.label }}</span>
+            <span v-for="(tick, idx) in scaleTicks" :key="idx">{{ tick }}</span>
           </div>
         </div>
       </div>
       <div v-if="hover" class="tip" :style="{ left: tipPos.x + 'px', top: tipPos.y + 'px' }">
         <p class="tip-h">周{{ DAYS[hover.di] }} {{ hourLabel(hover.hi) }}</p>
-        <div class="tip-row">Token {{ fmtTokens(hover.v) }}</div>
+        <div class="tip-row">Token <b>{{ fmtTokens(hover.tokens) }}</b></div>
+        <div class="tip-row">费用 <b>{{ fmtUsd(hover.cost) }}</b></div>
       </div>
     </div>
   </div>
@@ -183,12 +218,16 @@ function onMove(ev: MouseEvent) {
   min-width: 0;
   position: relative;
   z-index: 0;
+  display: flex;
+  flex-direction: column;
 }
 .heat-card.is-hover {
   z-index: 5;
 }
 .heat-body {
   position: relative;
+  margin-top: auto;
+  margin-bottom: auto;
 }
 .heat {
   width: 100%;
@@ -196,7 +235,7 @@ function onMove(ev: MouseEvent) {
   display: block;
 }
 .heat rect.on {
-  stroke: rgba(231, 237, 245, 0.55);
+  stroke: rgba(231, 237, 245, 0.7);
   stroke-width: 1;
 }
 .axis {
@@ -206,7 +245,7 @@ function onMove(ev: MouseEvent) {
 .heat-metric {
   font-size: 11px;
   color: var(--muted);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 .heat-foot {
   display: flex;
@@ -222,7 +261,7 @@ function onMove(ev: MouseEvent) {
 .heat-scale {
   display: block;
   width: 100%;
-  height: 8px;
+  height: 7px;
   border-radius: 99px;
 }
 .heat-ticks {
@@ -232,11 +271,10 @@ function onMove(ev: MouseEvent) {
   font-size: 10px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
 }
 .tip {
   position: absolute;
-  z-index: 2;
+  z-index: 6;
   transform: translate(-50%, calc(-100% - 8px));
   pointer-events: none;
   white-space: nowrap;
@@ -254,7 +292,15 @@ function onMove(ev: MouseEvent) {
   color: var(--text);
 }
 .tip-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+.tip-row b {
+  color: var(--text);
+  font-weight: 600;
 }
 </style>

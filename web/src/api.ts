@@ -12,6 +12,7 @@ export type Summary = {
   to: string
   tokens: TokenTotals
   cost_usd: number
+  cache_savings_usd?: number
   cost_coverage: number
   cache_hit_rate: number
   sessions: number
@@ -54,6 +55,11 @@ export type BreakdownItem = {
   cost_usd: number
   share: number
   pricing?: ModelPrice | null
+  input?: number | null
+  output?: number | null
+  cache_read?: number | null
+  cache_creation?: number | null
+  reasoning?: number | null
 }
 
 export type Distributions = {
@@ -65,6 +71,23 @@ export type Distributions = {
 
 export type ActivityCell = { dow: number; hour: number; tokens: number; cost_usd: number }
 export type Activity = { cells: ActivityCell[] }
+
+export type CalendarDay = { day: string; tokens: number; cost_usd: number }
+export type Calendar = { days: CalendarDay[] }
+
+export type FilterOptions = { sources: string[]; models: string[]; projects: string[] }
+
+export type DashboardResponse = {
+  summary: Summary
+  prev_summary?: Summary | null
+  series: UsageSeries
+  distributions: Distributions
+  activity: Activity
+  sessions: SessionRow[]
+  hosts: HostRow[]
+  filters: FilterOptions
+  calendar?: Calendar | null
+}
 
 export type HostRow = {
   host_id: string
@@ -123,6 +146,7 @@ export type Query = {
   model?: string
   project?: string
   hide_projects?: boolean
+  tz_offset?: number
 }
 
 function qs(q: Query & Record<string, string | number | boolean | undefined>): string {
@@ -135,8 +159,8 @@ function qs(q: Query & Record<string, string | number | boolean | undefined>): s
   return s ? `?${s}` : ''
 }
 
-async function get<T>(path: string): Promise<T> {
-  const r = await fetch(path)
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(path, signal ? { signal } : undefined)
   const ct = r.headers.get('content-type') || ''
   if (!r.ok) throw new Error(`${path} ${r.status}`)
   if (!ct.includes('json')) throw new Error(`${path} ${r.status} 响应不是 JSON`)
@@ -186,13 +210,32 @@ async function importPricing(text: string): Promise<PricingStatus & { imported: 
 
 export const api = {
   health: () => get<{ ok: boolean; version: string }>('/v1/health'),
-  summary: (q: Query) => get<Summary>('/v1/summary' + qs(q)),
-  series: (q: Query) => get<UsageSeries>('/v1/series' + qs(q)),
-  breakdown: (q: Query, by: string) => get<{ items: BreakdownItem[] }>('/v1/breakdown' + qs({ ...q, by })),
-  distributions: (q: Query) => get<Distributions>('/v1/distributions' + qs(q)),
-  activity: (q: Query) => get<Activity>('/v1/activity' + qs(q)),
-  sessions: (q: Query) => get<{ items: SessionRow[] }>('/v1/sessions' + qs({ ...q, limit: 200 })),
-  hosts: () => get<{ items: HostRow[] }>('/v1/hosts'),
+  dashboard: (
+    q: Query,
+    opts?: { signal?: AbortSignal; calendar?: boolean; limit?: number; days?: number },
+  ) =>
+    get<DashboardResponse>(
+      '/v1/dashboard' +
+        qs({
+          ...q,
+          limit: opts?.limit ?? 200,
+          calendar: opts?.calendar === false ? 'false' : undefined,
+          days: opts?.days,
+        }),
+      opts?.signal,
+    ),
+  calendar: (q: Query, days = 365, signal?: AbortSignal) =>
+    get<Calendar>('/v1/calendar' + qs({ ...q, days }), signal),
+  summary: (q: Query, signal?: AbortSignal) => get<Summary>('/v1/summary' + qs(q), signal),
+  series: (q: Query, signal?: AbortSignal) => get<UsageSeries>('/v1/series' + qs(q), signal),
+  breakdown: (q: Query, by: string, signal?: AbortSignal) =>
+    get<{ items: BreakdownItem[] }>('/v1/breakdown' + qs({ ...q, by }), signal),
+  distributions: (q: Query, signal?: AbortSignal) =>
+    get<Distributions>('/v1/distributions' + qs(q), signal),
+  activity: (q: Query, signal?: AbortSignal) => get<Activity>('/v1/activity' + qs(q), signal),
+  sessions: (q: Query, signal?: AbortSignal) =>
+    get<{ items: SessionRow[] }>('/v1/sessions' + qs({ ...q, limit: 200 }), signal),
+  hosts: (signal?: AbortSignal) => get<{ items: HostRow[] }>('/v1/hosts', signal),
   cursorAccounts: () =>
     get<{ items: CursorAccountRow[]; stale_days: number }>('/v1/cursor-accounts'),
   archiveCursorAccount: async (hash: string) => {

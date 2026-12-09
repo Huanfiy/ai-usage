@@ -1,33 +1,26 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { BreakdownItem, ModelPrice } from '../api'
-import { fmtMetric, fmtPct, fmtPerMillion, type Metric } from '../format'
+import type { BreakdownItem } from '../api'
+import { fmtMetric, fmtPct, fmtTokens, fmtUsd, type Metric } from '../format'
 
-const props = defineProps<{
-  title: string
-  items: BreakdownItem[]
-  labels?: Record<string, string>
-  showPricing?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    title: string
+    items: BreakdownItem[]
+    metric?: Metric
+    labels?: Record<string, string>
+    activeKey?: string
+  }>(),
+  { metric: 'tokens', activeKey: '' },
+)
 
-const metric = ref<Metric>('tokens')
+const emit = defineEmits<{ select: [string] }>()
+
 const hoveredKey = ref<string | null>(null)
 
 const PALETTE = ['#3ee0b3', '#5b8def', '#e8b15a', '#c084fc', '#e07a7a', '#2dd4bf', '#f0abfc']
 const OTHER_COLOR = '#64748b'
 const MAX_SLICES = 8
-
-const RATE_ROWS: Array<{
-  key: 'input' | 'output' | 'cache_write' | 'cache_read' | 'reasoning'
-  name: string
-  color: string
-}> = [
-  { key: 'input', name: '输入', color: '#3b82f6' },
-  { key: 'output', name: '输出', color: '#22c55e' },
-  { key: 'cache_write', name: '缓存创建', color: '#f97316' },
-  { key: 'cache_read', name: '缓存命中', color: '#a855f7' },
-  { key: 'reasoning', name: '推理', color: '#e8b15a' },
-]
 
 function valueOf(it: BreakdownItem, m: Metric): number {
   return m === 'cost' ? Number(it.cost_usd) || 0 : Number(it.tokens) || 0
@@ -42,7 +35,9 @@ function donutArc(cx: number, cy: number, r0: number, r1: number, a0: number, a1
   const sweep = a1 - a0
   if (sweep <= 0.001) return ''
   if (sweep >= 359.999) {
-    return donutArc(cx, cy, r0, r1, a0, a0 + 180) + ' ' + donutArc(cx, cy, r0, r1, a0 + 180, a0 + 360)
+    return (
+      donutArc(cx, cy, r0, r1, a0, a0 + 180) + ' ' + donutArc(cx, cy, r0, r1, a0 + 180, a0 + 360)
+    )
   }
   const large = sweep > 180 ? 1 : 0
   const p0 = polar(cx, cy, r1, a0)
@@ -63,26 +58,20 @@ function labelOf(key: string): string {
   return props.labels?.[key] || key
 }
 
-function rateOf(p: ModelPrice, key: (typeof RATE_ROWS)[number]['key']): number | null {
-  if (key === 'input') return p.input
-  if (key === 'output') return p.output
-  if (key === 'cache_read') return p.cache_read ?? p.input * 0.1
-  if (key === 'cache_write') return p.cache_write ?? p.input * 1.25
-  return p.reasoning ?? null
-}
-
 type Slice = {
   key: string
   label: string
+  tokens: number
+  cost: number
   value: number
   pct: number
   color: string
   d: string
-  pricing?: ModelPrice | null
+  selectable: boolean
 }
 
 const slices = computed((): Slice[] => {
-  const m = metric.value
+  const m = props.metric
   const sorted = [...props.items].sort((a, b) => valueOf(b, m) - valueOf(a, m))
   let collapsed: BreakdownItem[]
   if (sorted.length > MAX_SLICES) {
@@ -117,11 +106,13 @@ const slices = computed((): Slice[] => {
     return {
       key: it.key,
       label: labelOf(it.key),
+      tokens: Number(it.tokens) || 0,
+      cost: Number(it.cost_usd) || 0,
       value,
       pct,
       color: it.key === '其他' ? OTHER_COLOR : PALETTE[i % PALETTE.length],
       d,
-      pricing: it.pricing,
+      selectable: it.key !== '其他',
     }
   })
 })
@@ -129,27 +120,23 @@ const slices = computed((): Slice[] => {
 const total = computed(() => slices.value.reduce((s, i) => s + i.value, 0))
 const hasData = computed(() => slices.value.some((s) => s.value > 0))
 const hovering = computed(() => hoveredKey.value != null)
-const hovered = computed(() => slices.value.find((s) => s.key === hoveredKey.value) ?? null)
+const hoveredSlice = computed(() => slices.value.find((s) => s.key === hoveredKey.value) ?? null)
 
-const hoveredRates = computed(() => {
-  const p = hovered.value?.pricing
-  if (!p) return []
-  return RATE_ROWS.flatMap((row) => {
-    const value = rateOf(p, row.key)
-    if (value == null) return []
-    return [{ ...row, value }]
-  })
-})
+function isActive(key: string): boolean {
+  return !!props.activeKey && props.activeKey === key
+}
+
+function onSelect(s: Slice) {
+  if (!s.selectable) return
+  emit('select', s.key)
+}
 </script>
 
 <template>
   <div class="card" :class="{ 'is-hover': hovering }">
     <div class="card-head">
       <h2>{{ title }}</h2>
-      <div class="tabs">
-        <button :class="{ active: metric === 'tokens' }" @click="metric = 'tokens'">Token</button>
-        <button :class="{ active: metric === 'cost' }" @click="metric = 'cost'">费用</button>
-      </div>
+      <span class="click-hint">点击筛选</span>
     </div>
     <div v-if="hasData" class="donut-body" @mouseleave="hoveredKey = null">
       <svg class="donut" :class="{ hovering }" viewBox="0 0 140 140" aria-hidden="true">
@@ -158,40 +145,33 @@ const hoveredRates = computed(() => {
           :key="s.key"
           :d="s.d"
           :fill="s.color"
-          :class="{ on: hoveredKey === s.key }"
+          :class="{ on: hoveredKey === s.key || isActive(s.key), clickable: s.selectable }"
           @mouseenter="hoveredKey = s.key"
+          @click="onSelect(s)"
         />
-        <text class="donut-total" x="70" y="68" text-anchor="middle">{{ fmtMetric(metric, total) }}</text>
-        <text class="donut-unit" x="70" y="84" text-anchor="middle">{{ metric === 'cost' ? '费用' : 'Token' }}</text>
+        <text class="donut-total" x="70" y="68" text-anchor="middle">
+          {{ fmtMetric(metric, hoveredSlice ? hoveredSlice.value : total) }}
+        </text>
+        <text class="donut-unit" x="70" y="84" text-anchor="middle">
+          {{ hoveredSlice ? fmtPct(hoveredSlice.pct) : metric === 'cost' ? '费用' : 'Token' }}
+        </text>
       </svg>
       <ul class="legend" :class="{ hovering }">
         <li
           v-for="s in slices"
           :key="s.key"
-          :class="{ on: hoveredKey === s.key }"
+          :class="{ on: hoveredKey === s.key, active: isActive(s.key), clickable: s.selectable }"
+          :title="`${s.label} · ${fmtTokens(s.tokens)} · ${fmtUsd(s.cost)}`"
           @mouseenter="hoveredKey = s.key"
+          @click="onSelect(s)"
         >
           <span class="swatch" :style="{ background: s.color }" />
-          <span class="legend-key" :title="s.label">{{ s.label }}</span>
+          <span class="legend-key">{{ s.label }}</span>
           <span class="legend-val">{{ fmtMetric(metric, s.value) }}</span>
+          <span class="legend-sec">
+            {{ metric === 'cost' ? fmtTokens(s.tokens) : fmtUsd(s.cost) }}
+          </span>
           <span class="legend-pct">{{ fmtPct(s.pct) }}</span>
-          <div v-if="showPricing && hoveredKey === s.key" class="tip">
-            <p class="tip-h">{{ s.label }}</p>
-            <div class="tip-sum">
-              {{ fmtMetric(metric, s.value) }}
-              <span>{{ fmtPct(s.pct) }}</span>
-            </div>
-            <template v-if="hoveredRates.length">
-              <p class="tip-k">模型定价 · 每百万 Token</p>
-              <div v-for="row in hoveredRates" :key="row.key" class="tip-row">
-                <i :style="{ background: row.color }" />
-                <span>{{ row.name }}</span>
-                <b>{{ fmtPerMillion(row.value) }}</b>
-              </div>
-            </template>
-            <p v-else-if="s.key === '其他'" class="tip-muted">多项合计，无单一报价</p>
-            <p v-else class="tip-muted">无报价 · 已计入 Token、未计入费用</p>
-          </div>
         </li>
       </ul>
     </div>
@@ -207,22 +187,28 @@ const hoveredRates = computed(() => {
 .card.is-hover {
   z-index: 5;
 }
+.click-hint {
+  font-size: 11px;
+  color: var(--muted);
+}
 .donut-body {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 14px;
-  min-height: 160px;
+  gap: 16px;
+  min-height: 152px;
 }
 .donut {
-  width: 140px;
-  height: 140px;
-  flex: 0 0 140px;
+  width: 136px;
+  height: 136px;
+  flex: 0 0 136px;
   overflow: visible;
 }
 .donut path {
-  cursor: pointer;
   transition: opacity 0.15s ease-out, filter 0.15s ease-out;
+}
+.donut path.clickable {
+  cursor: pointer;
 }
 .donut.hovering path {
   opacity: 0.28;
@@ -259,22 +245,30 @@ const hoveredRates = computed(() => {
 .legend li {
   position: relative;
   display: grid;
-  grid-template-columns: 8px minmax(0, 1fr) auto auto;
+  grid-template-columns: 8px minmax(0, 1fr) auto auto auto;
   gap: 6px;
   align-items: center;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  transition: opacity 0.15s ease-out, background 0.12s ease, border-color 0.12s ease;
+}
+.legend li.clickable {
   cursor: pointer;
-  transition: opacity 0.15s ease-out;
+}
+.legend li.clickable:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+.legend li.active {
+  border-color: var(--mint);
+  background: rgba(26, 79, 66, 0.22);
 }
 .legend.hovering li {
-  opacity: 0.28;
+  opacity: 0.35;
 }
-.legend.hovering li.on {
+.legend.hovering li.on,
+.legend.hovering li.active {
   opacity: 1;
-  z-index: 1;
-}
-.legend li:nth-last-child(-n + 2) .tip {
-  top: auto;
-  bottom: calc(100% + 6px);
 }
 .swatch {
   width: 8px;
@@ -287,76 +281,18 @@ const hoveredRates = computed(() => {
   white-space: nowrap;
   color: var(--text);
 }
-.legend-val,
+.legend-val {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  font-weight: 500;
+}
+.legend-sec,
 .legend-pct {
   font-variant-numeric: tabular-nums;
   color: var(--muted);
 }
 .legend-pct {
-  min-width: 42px;
+  min-width: 40px;
   text-align: right;
-}
-.tip {
-  position: absolute;
-  left: 0;
-  top: calc(100% + 6px);
-  z-index: 4;
-  min-width: 188px;
-  max-width: min(260px, 100%);
-  pointer-events: none;
-  background: rgba(11, 14, 18, 0.94);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 10px 12px;
-  box-shadow: var(--shadow);
-  backdrop-filter: blur(8px);
-  font-size: 12px;
-}
-.tip-h {
-  margin: 0;
-  font-weight: 600;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.tip-sum {
-  margin-top: 4px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-.tip-sum span {
-  margin-left: 8px;
-  color: var(--muted);
-}
-.tip-k {
-  margin: 8px 0 4px;
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.tip-row {
-  display: grid;
-  grid-template-columns: 8px 1fr auto;
-  gap: 6px;
-  align-items: center;
-  margin-top: 3px;
-  font-variant-numeric: tabular-nums;
-  color: var(--muted);
-}
-.tip-row i {
-  width: 8px;
-  height: 8px;
-  border-radius: 99px;
-}
-.tip-row b {
-  font-weight: 600;
-  color: var(--text);
-}
-.tip-muted {
-  margin: 8px 0 0;
-  color: var(--muted);
-  font-size: 11px;
 }
 </style>

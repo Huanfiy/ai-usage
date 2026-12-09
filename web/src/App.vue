@@ -4,35 +4,51 @@ import {
   api,
   type ActivityCell,
   type BreakdownItem,
+  type CalendarDay,
+  type DashboardResponse,
   type Distributions,
   type HostRow,
-  type UsageSeries,
   type SessionRow,
   type Summary,
+  type UsageSeries,
 } from './api'
+import CalendarHeatmap from './components/CalendarHeatmap.vue'
 import CursorAccountsPage from './components/CursorAccountsPage.vue'
 import DonutCard from './components/DonutCard.vue'
 import FilterPill from './components/FilterPill.vue'
 import Heatmap from './components/Heatmap.vue'
 import KpiRow from './components/KpiRow.vue'
+import RankedBarCard from './components/RankedBarCard.vue'
 import SessionList from './components/SessionList.vue'
 import SettingsPage from './components/SettingsPage.vue'
 import TimeRangeBar from './components/TimeRangeBar.vue'
 import TrendChart from './components/TrendChart.vue'
-import { TZ_KEY, normalizeDisplayTz, tzOffsetMinutes, type DisplayTz } from './format'
+import { exportDashboardJson, exportSeriesCsv, exportSessionsCsv } from './export'
 import {
+  TZ_KEY,
+  fmtRelativeAge,
+  normalizeDisplayTz,
+  tzOffsetMinutes,
+  type DisplayTz,
+  type Metric,
+} from './format'
+import {
+  defaultRange,
   liveRange,
   loadStoredRange,
   presetLabel,
   reanchorRange,
+  resolveCustom,
   saveStoredRange,
+  toYmd,
   type AppliedRange,
 } from './timeRange'
+import { buildUrlSearch, hasUrlDashboardParams, parseUrlState } from './urlState'
 
 type Page = 'dash' | 'cursor' | 'settings'
-const POLL_MS = 15_000
-
+const POLL_MS = 30_000
 const HIDE_KEY = 'ai-usage.hideProjects'
+const METRIC_KEY = 'ai-usage.metric'
 
 function pageFromPath(path = location.pathname): Page {
   const p = path.replace(/\/+$/, '')
@@ -57,23 +73,48 @@ function readTz(): DisplayTz {
   }
 }
 
+function readMetric(): Metric {
+  try {
+    return localStorage.getItem(METRIC_KEY) === 'cost' ? 'cost' : 'tokens'
+  } catch {
+    return 'tokens'
+  }
+}
+
 const page = ref<Page>(pageFromPath())
-const host = ref('all')
-const source = ref('')
-const model = ref('')
-const project = ref('')
 const hideProjects = ref(readHide())
 const displayTz = ref<DisplayTz>(readTz())
 const tzOffset = computed(() => tzOffsetMinutes(displayTz.value))
+
+// Shared URLs with query params restore deterministically with canonical defaults
+// (`7d` / `tokens`) rather than mixing in the recipient's localStorage preferences.
+const initialHasUrl = hasUrlDashboardParams(location.search)
+const initialUrl = parseUrlState(location.search, new Date(), tzOffset.value)
+const applied = ref<AppliedRange>(
+  initialHasUrl
+    ? (initialUrl.range ?? defaultRange(new Date(), tzOffset.value))
+    : loadStoredRange(new Date(), tzOffset.value),
+)
+const host = ref(initialUrl.host ?? 'all')
+const source = ref(initialUrl.source ?? '')
+const model = ref(initialUrl.model ?? '')
+const project = ref(hideProjects.value ? '' : (initialUrl.project ?? ''))
+const metric = ref<Metric>(initialHasUrl ? (initialUrl.metric ?? 'tokens') : readMetric())
+
 const err = ref('')
 const loading = ref(false)
+const exportOpen = ref(false)
+const healthOpen = ref(false)
+const exportWrap = ref<HTMLElement | null>(null)
+const healthWrap = ref<HTMLElement | null>(null)
 
-const applied = ref<AppliedRange>(loadStoredRange(new Date(), tzOffset.value))
-
+const displayedSnapshot = ref<{ data: DashboardResponse; tag: string } | null>(null)
 const summary = ref<Summary | null>(null)
+const prevSummary = ref<Summary | null>(null)
 const trend = ref<UsageSeries | null>(null)
 const distributions = ref<Distributions>({ host: [], source: [], model: [], project: [] })
 const activity = ref<ActivityCell[]>([])
+const calendarDays = ref<CalendarDay[]>([])
 const sessions = ref<SessionRow[]>([])
 const hosts = ref<HostRow[]>([])
 const options = ref<{ sources: string[]; models: string[]; projects: string[] }>({
@@ -85,13 +126,26 @@ const options = ref<{ sources: string[]; models: string[]; projects: string[] }>
 const rangeLabel = computed(() =>
   presetLabel(applied.value.preset, applied.value.from, applied.value.to, tzOffset.value),
 )
-// Polling must not reset a zoomed chart; only explicit range/filter changes do.
-const trendViewKey = computed(() => JSON.stringify([
-  applied.value, host.value, source.value, model.value, project.value, hideProjects.value,
-]))
 
-const query = computed(() => {
-  const range = liveRange(applied.value, new Date(), tzOffset.value)
+// Polling must not reset a zoomed chart; only explicit range/filter changes do.
+const trendViewKey = computed(() =>
+  JSON.stringify([
+    applied.value,
+    host.value,
+    source.value,
+    model.value,
+    project.value,
+    hideProjects.value,
+  ]),
+)
+
+const hasActiveFilters = computed(
+  () => host.value !== 'all' || !!source.value || !!model.value || (!hideProjects.value && !!project.value),
+)
+
+// Build a fresh query per request so silent 30s polling always advances `to` to real `now`.
+function buildQuery(now = new Date()) {
+  const range = liveRange(applied.value, now, tzOffset.value)
   return {
     from: range.from.toISOString(),
     to: range.to.toISOString(),
@@ -100,8 +154,100 @@ const query = computed(() => {
     model: model.value || undefined,
     project: hideProjects.value ? undefined : project.value || undefined,
     hide_projects: hideProjects.value,
+    tz_offset: tzOffset.value,
   }
+}
+
+function currentExportTag(): string {
+  const r = applied.value
+  return r.preset === 'custom'
+    ? `${toYmd(r.from, tzOffset.value)}_${toYmd(r.to, tzOffset.value)}`
+    : r.preset
+}
+
+// Calendar covers 365 days and depends only on timezone + filters, never on the selected range.
+const calendarKey = computed(() =>
+  [
+    host.value,
+    source.value,
+    model.value,
+    hideProjects.value ? '' : project.value,
+    hideProjects.value ? '1' : '0',
+    displayTz.value,
+  ].join('|'),
+)
+
+// Stable SWR cache key: sliding presets reuse cached results immediately on switch.
+const cacheKey = computed(() => {
+  const r = applied.value
+  const rangePart =
+    r.preset === 'custom'
+      ? `custom:${toYmd(r.from, tzOffset.value)}..${toYmd(r.to, tzOffset.value)}`
+      : r.preset
+  return `${rangePart}|${calendarKey.value}`
 })
+
+const swrCache = new Map<string, { data: DashboardResponse; tag: string }>()
+const calendarCache = new Map<string, { days: CalendarDay[]; fetchedAt: number }>()
+const SWR_MAX_ENTRIES = 24
+const CALENDAR_REFRESH_MS = 60_000
+
+function putCache(key: string, entry: { data: DashboardResponse; tag: string }) {
+  if (swrCache.has(key)) swrCache.delete(key)
+  swrCache.set(key, entry)
+  if (swrCache.size > SWR_MAX_ENTRIES) {
+    const oldest = swrCache.keys().next().value
+    if (oldest !== undefined) swrCache.delete(oldest)
+  }
+}
+
+function putCalendarCache(key: string, days: CalendarDay[]) {
+  if (calendarCache.has(key)) calendarCache.delete(key)
+  calendarCache.set(key, { days, fetchedAt: Date.now() })
+  if (calendarCache.size > SWR_MAX_ENTRIES) {
+    const oldest = calendarCache.keys().next().value
+    if (oldest !== undefined) calendarCache.delete(oldest)
+  }
+}
+
+function asList(v: BreakdownItem[] | undefined): BreakdownItem[] {
+  return Array.isArray(v) ? v : []
+}
+
+function applyDashboard(
+  data: DashboardResponse,
+  tag: string,
+  cKey: string,
+): DashboardResponse {
+  if (data.calendar?.days) {
+    putCalendarCache(cKey, data.calendar.days)
+  }
+  const cal = data.calendar?.days
+    ? data.calendar
+    : calendarCache.has(cKey)
+      ? { days: calendarCache.get(cKey)!.days }
+      : null
+  const merged: DashboardResponse = { ...data, calendar: cal }
+  displayedSnapshot.value = { data: merged, tag }
+  summary.value = merged.summary
+  prevSummary.value = merged.prev_summary ?? null
+  trend.value = merged.series
+  distributions.value = {
+    host: asList(merged.distributions?.host),
+    source: asList(merged.distributions?.source),
+    model: asList(merged.distributions?.model),
+    project: asList(merged.distributions?.project),
+  }
+  activity.value = merged.activity?.cells ?? []
+  calendarDays.value = cal?.days ?? []
+  sessions.value = merged.sessions ?? []
+  hosts.value = merged.hosts ?? []
+  if (host.value !== 'all' && !hosts.value.some((h) => h.host_id === host.value)) {
+    host.value = 'all'
+  }
+  options.value = merged.filters ?? { sources: [], models: [], projects: [] }
+  return merged
+}
 
 const sourceOpts = computed(() => options.value.sources.map((s) => ({ value: s, label: s })))
 const modelOpts = computed(() => options.value.models.map((m) => ({ value: m, label: m })))
@@ -110,57 +256,84 @@ const hostOpts = computed(() =>
   hosts.value.map((h) => ({ value: h.host_id, label: hostLabel(h.host_id, h.hostname) })),
 )
 
-function asList(v: BreakdownItem[] | undefined): BreakdownItem[] {
-  return Array.isArray(v) ? v : []
+const hostLabels = computed(() => {
+  const m: Record<string, string> = {}
+  for (const h of hosts.value) m[h.host_id] = hostLabel(h.host_id, h.hostname)
+  return m
+})
+
+function hostLabel(hostId: string, hostname: string): string {
+  if (hostId.startsWith('acct:')) return `账号 · ${hostname}`
+  return hostname
 }
+
+const machineHosts = computed(() => {
+  const now = Date.now()
+  return hosts.value
+    .filter((h) => !h.host_id.startsWith('acct:'))
+    .map((h) => ({
+      ...h,
+      age: fmtRelativeAge(h.last_seen, now),
+    }))
+})
+
+const latestHostAge = computed(() => machineHosts.value[0]?.age ?? '')
 
 let refreshSeq = 0
 let inFlight = false
+let activeController: AbortController | null = null
 
-async function refresh(opts?: { silent?: boolean }) {
+async function refresh(opts?: { silent?: boolean; bypassCache?: boolean }) {
   const silent = opts?.silent === true
   if (silent && inFlight) return
+
+  const key = cacheKey.value
+  const cKey = calendarKey.value
+  const tag = currentExportTag()
+  const cached = !opts?.bypassCache ? swrCache.get(key) : undefined
+  if (cached && !silent) {
+    // Instant stale-while-revalidate render before background revalidation.
+    applyDashboard(cached.data, cached.tag, cKey)
+  }
+
+  if (activeController && !silent) {
+    activeController.abort()
+  }
+  const controller = new AbortController()
+  activeController = controller
   const my = ++refreshSeq
   inFlight = true
-  if (!silent) {
+  if (!silent && !cached) {
     loading.value = true
     err.value = ''
   }
+
+  const calCached = !opts?.bypassCache ? calendarCache.get(cKey) : undefined
+  const needCalendar =
+    !calCached ||
+    opts?.bypassCache === true ||
+    (silent && Date.now() - calCached.fetchedAt >= CALENDAR_REFRESH_MS)
+
   try {
-    const q = query.value
-    const [s, ser, dist, act, sess, hs, fo] = await Promise.all([
-      api.summary(q),
-      api.series(q),
-      api.distributions(q),
-      api.activity(q),
-      api.sessions(q),
-      api.hosts(),
-      api.filters(q),
-    ])
+    const q = buildQuery(new Date())
+    const data = await api.dashboard(q, {
+      signal: controller.signal,
+      calendar: needCalendar,
+      limit: 200,
+    })
     if (my !== refreshSeq) return
-    summary.value = s
-    trend.value = ser
-    distributions.value = {
-      host: asList(dist.host),
-      source: asList(dist.source),
-      model: asList(dist.model),
-      project: asList(dist.project),
-    }
-    activity.value = act.cells ?? []
-    sessions.value = sess.items
-    hosts.value = hs.items
-    if (host.value !== 'all' && !hosts.value.some((h) => h.host_id === host.value)) {
-      host.value = 'all'
-    }
-    options.value = fo
+    const merged = applyDashboard(data, tag, cKey)
+    putCache(key, { data: merged, tag })
     err.value = ''
   } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') return
     if (my !== refreshSeq) return
     err.value = e instanceof Error ? e.message : String(e)
   } finally {
     if (my === refreshSeq) {
       inFlight = false
       loading.value = false
+      if (activeController === controller) activeController = null
     }
   }
 }
@@ -179,14 +352,111 @@ function onRangeApply(r: AppliedRange) {
   saveStoredRange(r, tzOffset.value)
 }
 
+function drillToDay(ymd: string) {
+  const r = resolveCustom(ymd, ymd, new Date(), tzOffset.value)
+  onRangeApply({ ...r, preset: 'custom' })
+}
+
+function toggleFilter(kind: 'host' | 'source' | 'model' | 'project', value: string) {
+  if (kind === 'host') {
+    host.value = host.value === value ? 'all' : value
+  } else if (kind === 'source') {
+    source.value = source.value === value ? '' : value
+  } else if (kind === 'model') {
+    model.value = model.value.toLowerCase() === value.toLowerCase() ? '' : value
+  } else if (kind === 'project') {
+    project.value = project.value === value ? '' : value
+  }
+}
+
+function clearFilters() {
+  host.value = 'all'
+  source.value = ''
+  model.value = ''
+  project.value = ''
+}
+
+let restoringPop = false
+
+function syncUrl(mode: 'push' | 'replace' = 'push') {
+  if (page.value !== 'dash' || restoringPop) return
+  const search = buildUrlSearch(
+    {
+      applied: applied.value,
+      host: host.value,
+      source: source.value,
+      model: model.value,
+      project: hideProjects.value ? '' : project.value,
+      metric: metric.value,
+    },
+    tzOffset.value,
+  )
+  const target = `/${search}`
+  if (location.pathname + location.search !== target) {
+    if (mode === 'push') history.pushState({}, '', target)
+    else history.replaceState({}, '', target)
+  }
+}
+
 function go(next: Page) {
-  const path = next === 'settings' ? '/settings' : next === 'cursor' ? '/cursor' : '/'
-  if (location.pathname !== path) history.pushState({}, '', path)
+  const search =
+    next === 'dash'
+      ? buildUrlSearch(
+          {
+            applied: applied.value,
+            host: host.value,
+            source: source.value,
+            model: model.value,
+            project: hideProjects.value ? '' : project.value,
+            metric: metric.value,
+          },
+          tzOffset.value,
+        )
+      : ''
+  const path = next === 'settings' ? '/settings' : next === 'cursor' ? '/cursor' : `/${search}`
+  if (location.pathname + location.search !== path) history.pushState({}, '', path)
   page.value = next
 }
 
 function onPop() {
-  page.value = pageFromPath()
+  restoringPop = true
+  try {
+    page.value = pageFromPath()
+    if (page.value === 'dash') {
+      const parsed = parseUrlState(location.search, new Date(), tzOffset.value)
+      applied.value = parsed.range ?? defaultRange(new Date(), tzOffset.value)
+      saveStoredRange(applied.value, tzOffset.value)
+      host.value = parsed.host ?? 'all'
+      source.value = parsed.source ?? ''
+      model.value = parsed.model ?? ''
+      project.value = hideProjects.value ? '' : (parsed.project ?? '')
+      metric.value = parsed.metric ?? 'tokens'
+    }
+  } finally {
+    // Release after synchronous watchers flush in microtask.
+    queueMicrotask(() => {
+      restoringPop = false
+    })
+  }
+}
+
+function doExport(kind: 'series' | 'sessions' | 'json') {
+  exportOpen.value = false
+  const snap = displayedSnapshot.value
+  if (!snap) return
+  if (kind === 'series') exportSeriesCsv(snap.data, snap.tag)
+  else if (kind === 'sessions') exportSessionsCsv(snap.data, hostLabels.value, snap.tag)
+  else exportDashboardJson(snap.data, snap.tag)
+}
+
+function onDocPointer(ev: PointerEvent) {
+  const target = ev.target as Node
+  if (exportOpen.value && exportWrap.value && !exportWrap.value.contains(target)) {
+    exportOpen.value = false
+  }
+  if (healthOpen.value && healthWrap.value && !healthWrap.value.contains(target)) {
+    healthOpen.value = false
+  }
 }
 
 watch(displayTz, (next, prev) => {
@@ -200,6 +470,15 @@ watch(displayTz, (next, prev) => {
   saveStoredRange(reanchored, tzOffsetMinutes(next))
 })
 
+watch(metric, (v) => {
+  try {
+    localStorage.setItem(METRIC_KEY, v)
+  } catch {
+    /* ignore quota */
+  }
+  syncUrl('push')
+})
+
 watch(hideProjects, (v) => {
   try {
     localStorage.setItem(HIDE_KEY, v ? '1' : '0')
@@ -210,10 +489,15 @@ watch(hideProjects, (v) => {
 })
 
 watch([applied, host, source, model, project, hideProjects], () => {
+  syncUrl('push')
   void refresh()
 })
+
 watch(page, (p) => {
-  if (p === 'dash') poll()
+  if (p === 'dash') {
+    syncUrl('replace')
+    poll()
+  }
 })
 
 let pollTimer: ReturnType<typeof setInterval> | undefined
@@ -221,25 +505,18 @@ let pollTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   window.addEventListener('popstate', onPop)
   document.addEventListener('visibilitychange', onVisibility)
+  document.addEventListener('pointerdown', onDocPointer)
   pollTimer = setInterval(poll, POLL_MS)
+  syncUrl('replace')
   void refresh()
 })
 onUnmounted(() => {
   window.removeEventListener('popstate', onPop)
   document.removeEventListener('visibilitychange', onVisibility)
+  document.removeEventListener('pointerdown', onDocPointer)
   if (pollTimer !== undefined) clearInterval(pollTimer)
+  activeController?.abort()
 })
-
-const hostLabels = computed(() => {
-  const m: Record<string, string> = {}
-  for (const h of hosts.value) m[h.host_id] = hostLabel(h.host_id, h.hostname)
-  return m
-})
-
-function hostLabel(hostId: string, hostname: string): string {
-  if (hostId.startsWith('acct:')) return `账号 · ${hostname}`
-  return hostname
-}
 </script>
 
 <template>
@@ -249,11 +526,33 @@ function hostLabel(hostId: string, hostname: string): string {
         <h1>AI <span>Usage</span></h1>
         <p>本地解析 · 多主机聚合 · 费用为估算非账单</p>
       </div>
-      <nav class="nav" aria-label="页面">
-        <a href="/" :class="{ active: page === 'dash' }" @click.prevent="go('dash')">看板</a>
-        <a href="/cursor" :class="{ active: page === 'cursor' }" @click.prevent="go('cursor')">Cursor</a>
-        <a href="/settings" :class="{ active: page === 'settings' }" @click.prevent="go('settings')">设置</a>
-      </nav>
+      <div class="top-right">
+        <div v-if="machineHosts.length > 0" ref="healthWrap" class="health-wrap">
+          <button
+            type="button"
+            class="health-pill"
+            :aria-expanded="healthOpen"
+            @click="healthOpen = !healthOpen"
+          >
+            <i class="status-dot" />
+            <span>{{ machineHosts.length }} 台终端 · 最近上报 {{ latestHostAge }}</span>
+          </button>
+          <div v-if="healthOpen" class="health-pop" role="dialog" aria-label="终端最近上报">
+            <p class="health-title">终端最近上报（无新用量时不发请求）</p>
+            <div v-for="h in machineHosts" :key="h.host_id" class="health-row">
+              <i class="status-dot" />
+              <span class="health-name" :title="h.hostname">{{ h.hostname }}</span>
+              <span v-if="h.agent_version" class="health-ver">v{{ h.agent_version }}</span>
+              <span class="health-age">{{ h.age }}</span>
+            </div>
+          </div>
+        </div>
+        <nav class="nav" aria-label="页面">
+          <a href="/" :class="{ active: page === 'dash' }" @click.prevent="go('dash')">看板</a>
+          <a href="/cursor" :class="{ active: page === 'cursor' }" @click.prevent="go('cursor')">Cursor</a>
+          <a href="/settings" :class="{ active: page === 'settings' }" @click.prevent="go('settings')">设置</a>
+        </nav>
+      </div>
     </header>
 
     <p v-if="err" class="err">{{ err }}</p>
@@ -262,6 +561,22 @@ function hostLabel(hostId: string, hostname: string): string {
       <div class="toolbar">
         <TimeRangeBar :applied="applied" :offset-min="tzOffset" @apply="onRangeApply" />
         <div class="filter-pills">
+          <div class="metric-seg" role="radiogroup" aria-label="全局指标">
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="metric === 'tokens'"
+              :class="{ active: metric === 'tokens' }"
+              @click="metric = 'tokens'"
+            >Token</button>
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="metric === 'cost'"
+              :class="{ active: metric === 'cost', amber: metric === 'cost' }"
+              @click="metric = 'cost'"
+            >费用</button>
+          </div>
           <FilterPill v-model="source" label="工具" :options="sourceOpts">
             <svg viewBox="0 0 16 16">
               <path d="M4 5l3 3-3 3" />
@@ -285,21 +600,92 @@ function hostLabel(hostId: string, hostname: string): string {
               <path d="M6 13.2h4M8 11v2.2" />
             </svg>
           </FilterPill>
+          <button
+            v-if="hasActiveFilters"
+            type="button"
+            class="chip clear-btn"
+            title="清除所有筛选条件"
+            @click="clearFilters"
+          >清除</button>
+          <div ref="exportWrap" class="export-wrap">
+            <button
+              type="button"
+              class="chip export-btn"
+              :disabled="!displayedSnapshot"
+              aria-haspopup="menu"
+              :aria-expanded="exportOpen"
+              @click="exportOpen = !exportOpen"
+            >导出</button>
+            <div v-if="exportOpen" class="export-menu" role="menu">
+              <button type="button" role="menuitem" @click="doExport('series')">趋势明细 CSV</button>
+              <button type="button" role="menuitem" @click="doExport('sessions')">会话列表 CSV</button>
+              <button type="button" role="menuitem" @click="doExport('json')">完整快照 JSON</button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <KpiRow v-if="summary" :summary="summary" :loading="loading" />
+      <KpiRow v-if="summary" :summary="summary" :prev-summary="prevSummary" :loading="loading" />
+
+      <TrendChart
+        :series="trend"
+        :metric="metric"
+        :range-label="rangeLabel"
+        :reset-key="trendViewKey"
+        :tz="displayTz"
+        @drill-day="drillToDay"
+      />
+
       <section class="grid">
-        <TrendChart :series="trend" :range-label="rangeLabel" :reset-key="trendViewKey" :tz="displayTz" />
-        <Heatmap :cells="activity" :tz="displayTz" />
+        <Heatmap :cells="activity" :metric="metric" :tz="displayTz" />
+        <CalendarHeatmap
+          :days="calendarDays"
+          :metric="metric"
+          :tz="displayTz"
+          @select-day="drillToDay"
+        />
       </section>
+
       <section class="donuts">
-        <DonutCard title="终端分布" :items="distributions.host" :labels="hostLabels" />
-        <DonutCard title="工具分布" :items="distributions.source" />
-        <DonutCard title="模型分布" :items="distributions.model" show-pricing />
-        <DonutCard title="项目分布" :items="distributions.project" />
+        <RankedBarCard
+          title="模型分布"
+          :items="distributions.model"
+          :metric="metric"
+          :active-key="model"
+          show-efficiency
+          @select="toggleFilter('model', $event)"
+        />
+        <RankedBarCard
+          v-if="!hideProjects"
+          title="项目分布"
+          :items="distributions.project"
+          :metric="metric"
+          :active-key="project"
+          @select="toggleFilter('project', $event)"
+        />
+        <DonutCard
+          title="工具分布"
+          :items="distributions.source"
+          :metric="metric"
+          :active-key="source"
+          @select="toggleFilter('source', $event)"
+        />
+        <DonutCard
+          title="终端分布"
+          :items="distributions.host"
+          :metric="metric"
+          :labels="hostLabels"
+          :active-key="host === 'all' ? '' : host"
+          @select="toggleFilter('host', $event)"
+        />
       </section>
-      <SessionList :sessions="sessions" :tz="displayTz" />
+
+      <SessionList
+        :sessions="sessions"
+        :tz="displayTz"
+        :host-labels="hostLabels"
+        :show-host="host === 'all' && hosts.length > 1"
+      />
     </template>
 
     <CursorAccountsPage v-else-if="page === 'cursor'" :tz="displayTz" />
@@ -311,7 +697,7 @@ function hostLabel(hostId: string, hostname: string): string {
       :hosts="hosts"
       @update:hide-projects="hideProjects = $event"
       @update:tz="displayTz = $event"
-      @changed="refresh"
+      @changed="refresh({ bypassCache: true })"
     />
   </div>
 </template>

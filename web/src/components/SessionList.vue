@@ -3,11 +3,21 @@ import { computed, ref, watch } from 'vue'
 import type { SessionRow, TokenTotals } from '../api'
 import { fmtDur, fmtSessionSpan, fmtTokens, type DisplayTz } from '../format'
 
-const props = defineProps<{ sessions: SessionRow[]; tz?: DisplayTz }>()
+type SortKey = 'time' | 'duration' | 'active' | 'messages' | 'tokens'
+
+const props = defineProps<{
+  sessions: SessionRow[]
+  tz?: DisplayTz
+  hostLabels?: Record<string, string>
+  showHost?: boolean
+}>()
 
 const PAGE_SIZES = [10, 20, 50]
 const pageSize = ref(10)
 const page = ref(1)
+const search = ref('')
+const sortKey = ref<SortKey>('time')
+const sortDir = ref<'desc' | 'asc'>('desc')
 const tokenTip = ref<string | null>(null)
 const colTip = ref<string | null>(null)
 
@@ -20,7 +30,7 @@ const PARTS: { key: keyof TokenTotals; name: string; color: string }[] = [
 ]
 
 const COL_TIPS: {
-  key: string
+  key: SortKey
   label: string
   title: string
   body: string
@@ -56,12 +66,67 @@ const COL_TIPS: {
   },
 ]
 
-const total = computed(() => props.sessions.length)
+function hostName(id: string): string {
+  return props.hostLabels?.[id] || id
+}
+
+const hasMultipleHosts = computed(() => {
+  if (props.showHost) return true
+  const ids = new Set(props.sessions.map((s) => s.host_id))
+  return ids.size > 1
+})
+
+function toggleSort(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDir.value = sortDir.value === 'desc' ? 'asc' : 'desc'
+  } else {
+    sortKey.value = key
+    sortDir.value = 'desc'
+  }
+  page.value = 1
+}
+
+function sortArrow(key: SortKey): string {
+  if (sortKey.value !== key) return ''
+  return sortDir.value === 'desc' ? ' ↓' : ' ↑'
+}
+
+const filteredAndSorted = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  let list = props.sessions
+  if (q) {
+    list = list.filter(
+      (s) =>
+        s.project.toLowerCase().includes(q) ||
+        s.source.toLowerCase().includes(q) ||
+        hostName(s.host_id).toLowerCase().includes(q),
+    )
+  }
+  const key = sortKey.value
+  const mul = sortDir.value === 'desc' ? -1 : 1
+  return [...list].sort((a, b) => {
+    let diff = 0
+    if (key === 'time') {
+      diff = a.last_message_at.localeCompare(b.last_message_at)
+    } else if (key === 'duration') {
+      diff = a.duration_seconds - b.duration_seconds
+    } else if (key === 'active') {
+      diff = a.active_seconds - b.active_seconds
+    } else if (key === 'messages') {
+      diff = a.message_count - b.message_count
+    } else if (key === 'tokens') {
+      diff = (a.tokens?.total ?? 0) - (b.tokens?.total ?? 0)
+    }
+    return diff * mul
+  })
+})
+
+const total = computed(() => filteredAndSorted.value.length)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 const pageItems = computed(() => {
   const start = (page.value - 1) * pageSize.value
-  return props.sessions.slice(start, start + pageSize.value)
+  return filteredAndSorted.value.slice(start, start + pageSize.value)
 })
 
 const fromN = computed(() => (total.value === 0 ? 0 : (page.value - 1) * pageSize.value + 1))
@@ -77,7 +142,7 @@ const pageNums = computed(() => {
   return Array.from({ length: end - start + 1 }, (_, i) => start + i)
 })
 
-watch(pageSize, () => {
+watch([pageSize, search], () => {
   page.value = 1
 })
 
@@ -110,68 +175,102 @@ function tipBelow(s: SessionRow): boolean {
 <template>
   <section class="card" :class="{ 'has-tip': tokenTip || colTip }">
     <div class="card-head">
-      <h2>会话列表</h2>
-      <label class="page-size">
-        每页
-        <select v-model.number="pageSize">
-          <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
-        </select>
-      </label>
+      <div class="head-left">
+        <h2>会话列表</h2>
+        <span v-if="sessions.length >= 200" class="cap-note" title="为保证响应速度，最多返回最近 200 条会话">
+          最近 200 条
+        </span>
+      </div>
+      <div class="head-tools">
+        <input
+          v-model="search"
+          type="text"
+          class="search-input"
+          placeholder="搜索项目 / 工具 / 终端…"
+          aria-label="搜索会话"
+        />
+        <label class="page-size">
+          每页
+          <select v-model.number="pageSize">
+            <option v-for="n in PAGE_SIZES" :key="n" :value="n">{{ n }}</option>
+          </select>
+        </label>
+      </div>
     </div>
-    <table v-if="pageItems.length">
-      <thead>
-        <tr>
-          <th>工具</th>
-          <th>项目</th>
-          <th>时间</th>
-          <th v-for="c in COL_TIPS" :key="c.key">
-            <span
-              class="col-label"
-              @mouseenter="colTip = c.key"
-              @mouseleave="colTip = null"
+
+    <div class="table-wrap">
+      <table v-if="pageItems.length">
+        <thead>
+          <tr>
+            <th v-if="hasMultipleHosts">终端</th>
+            <th>工具</th>
+            <th>项目</th>
+            <th>
+              <button
+                type="button"
+                class="sort-btn"
+                :class="{ active: sortKey === 'time' }"
+                @click="toggleSort('time')"
+              >时间{{ sortArrow('time') }}</button>
+            </th>
+            <th v-for="c in COL_TIPS" :key="c.key">
+              <span
+                class="col-label"
+                @mouseenter="colTip = c.key"
+                @mouseleave="colTip = null"
+              >
+                <button
+                  type="button"
+                  class="sort-btn"
+                  :class="{ active: sortKey === c.key }"
+                  @click="toggleSort(c.key)"
+                >{{ c.label }}{{ sortArrow(c.key) }}</button>
+                <div v-if="colTip === c.key" class="tip below col" :class="{ end: c.end }">
+                  <p class="tip-h">{{ c.title }}</p>
+                  <p class="tip-p">{{ c.body }}</p>
+                  <template v-if="c.parts">
+                    <div v-for="p in PARTS" :key="p.key" class="tip-row">
+                      <i :style="{ background: p.color }" />
+                      <span>{{ p.name }}</span>
+                    </div>
+                  </template>
+                </div>
+              </span>
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="s in pageItems" :key="sessionKey(s)">
+            <td v-if="hasMultipleHosts" class="host-col" :title="hostName(s.host_id)">
+              {{ hostName(s.host_id) }}
+            </td>
+            <td class="mono">{{ s.source }}</td>
+            <td>{{ s.project }}</td>
+            <td class="mono time">{{ fmtSessionSpan(s.first_message_at, s.last_message_at, tz) }}</td>
+            <td>{{ fmtDur(s.duration_seconds) }}</td>
+            <td>{{ fmtDur(s.active_seconds) }}</td>
+            <td>{{ s.user_message_count }} / {{ s.message_count }}</td>
+            <td
+              class="token-cell"
+              @mouseenter="tokenTip = sessionKey(s)"
+              @mouseleave="tokenTip = null"
             >
-              {{ c.label }}
-              <div v-if="colTip === c.key" class="tip below col" :class="{ end: c.end }">
-                <p class="tip-h">{{ c.title }}</p>
-                <p class="tip-p">{{ c.body }}</p>
-                <template v-if="c.parts">
-                  <div v-for="p in PARTS" :key="p.key" class="tip-row">
-                    <i :style="{ background: p.color }" />
-                    <span>{{ p.name }}</span>
-                  </div>
-                </template>
+              {{ fmtTokens(s.tokens?.total ?? 0) }}
+              <div v-if="tokenTip === sessionKey(s)" class="tip" :class="{ below: tipBelow(s) }">
+                <p class="tip-h">Token {{ fmtTokens(s.tokens?.total ?? 0) }}</p>
+                <div v-for="p in tokenParts(s)" :key="p.key" class="tip-row">
+                  <i :style="{ background: p.color }" />
+                  <span>{{ p.name }}</span>
+                  <b>{{ fmtTokens(p.value) }}</b>
+                </div>
               </div>
-            </span>
-          </th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr v-for="s in pageItems" :key="sessionKey(s)">
-          <td class="mono">{{ s.source }}</td>
-          <td>{{ s.project }}</td>
-          <td class="mono time">{{ fmtSessionSpan(s.first_message_at, s.last_message_at, tz) }}</td>
-          <td>{{ fmtDur(s.duration_seconds) }}</td>
-          <td>{{ fmtDur(s.active_seconds) }}</td>
-          <td>{{ s.user_message_count }} / {{ s.message_count }}</td>
-          <td
-            class="token-cell"
-            @mouseenter="tokenTip = sessionKey(s)"
-            @mouseleave="tokenTip = null"
-          >
-            {{ fmtTokens(s.tokens?.total ?? 0) }}
-            <div v-if="tokenTip === sessionKey(s)" class="tip" :class="{ below: tipBelow(s) }">
-              <p class="tip-h">Token {{ fmtTokens(s.tokens?.total ?? 0) }}</p>
-              <div v-for="p in tokenParts(s)" :key="p.key" class="tip-row">
-                <i :style="{ background: p.color }" />
-                <span>{{ p.name }}</span>
-                <b>{{ fmtTokens(p.value) }}</b>
-              </div>
-            </div>
-          </td>
-        </tr>
-      </tbody>
-    </table>
-    <div v-else class="empty">窗口内没有会话</div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-else class="empty">{{ search ? '没有匹配的会话' : '窗口内没有会话' }}</div>
+    </div>
+
     <div v-if="total" class="pager">
       <span class="pager-meta">第 {{ fromN }}–{{ toN }} 条，共 {{ total }} 条</span>
       <div class="pager-btns">
@@ -199,6 +298,37 @@ function tipBelow(s: SessionRow): boolean {
 .card.has-tip {
   z-index: 5;
 }
+.head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.cap-note {
+  font-size: 11px;
+  color: var(--muted);
+}
+.head-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.search-input {
+  width: 190px;
+  padding: 5px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.table-wrap {
+  overflow-x: auto;
+}
+.host-col {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+}
 .time {
   white-space: nowrap;
 }
@@ -206,11 +336,25 @@ function tipBelow(s: SessionRow): boolean {
   position: relative;
   cursor: default;
 }
+.sort-btn {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font-weight: inherit;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.sort-btn:hover {
+  color: var(--text);
+}
+.sort-btn.active {
+  color: var(--mint);
+}
 .col-label {
   position: relative;
   display: inline-block;
-  border-bottom: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent);
-  cursor: help;
+  border-bottom: 1px dashed color-mix(in srgb, var(--muted) 50%, transparent);
 }
 .tip.below {
   bottom: auto;

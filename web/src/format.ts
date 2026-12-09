@@ -14,9 +14,53 @@ export function fmtInt(n: number): string {
 
 export function fmtAxisTokens(n: number): string {
   const x = Number(n) || 0
+  if (x >= 1_000_000_000) return (x / 1_000_000_000).toFixed(x >= 10_000_000_000 ? 0 : 1) + 'B'
   if (x >= 1_000_000) return (x / 1_000_000).toFixed(x >= 10_000_000 ? 0 : 1) + 'M'
   if (x >= 1000) return Math.round(x / 1000) + 'k'
   return String(Math.round(x))
+}
+
+export function fmtAxisUsd(n: number): string {
+  const x = Number(n) || 0
+  if (x <= 0) return '$0'
+  if (x >= 1000) return '$' + (x / 1000).toFixed(1) + 'k'
+  if (x >= 10) return '$' + Math.round(x)
+  if (x >= 1) return '$' + x.toFixed(1)
+  return '$' + x.toFixed(2)
+}
+
+export type DeltaInfo = {
+  text: string
+  dir: 'up' | 'down' | 'flat'
+  ratio: number
+}
+
+/** Period-over-period delta formatted concisely (`+14%`, `-8%`, `持平`). */
+export function fmtDeltaPct(cur: number, prev: number | null | undefined): DeltaInfo | null {
+  if (prev == null || !Number.isFinite(prev)) return null
+  if (prev <= 0) {
+    if (cur <= 0) return null
+    return { text: '新增', dir: 'up', ratio: Infinity }
+  }
+  const ratio = (cur - prev) / prev
+  if (Math.abs(ratio) < 0.005) return { text: '0%', dir: 'flat', ratio: 0 }
+  const pct = Math.abs(ratio) * 100
+  const num = pct >= 100 ? Math.round(pct).toString() : pct >= 10 ? pct.toFixed(0) : pct.toFixed(1)
+  return {
+    text: `${ratio > 0 ? '+' : '-'}${num}%`,
+    dir: ratio > 0 ? 'up' : 'down',
+    ratio,
+  }
+}
+
+export function fmtRelativeAge(iso: string, nowMs = Date.now()): string {
+  const t = new Date(iso).getTime()
+  if (!Number.isFinite(t)) return '—'
+  const sec = Math.max(0, Math.floor((nowMs - t) / 1000))
+  if (sec < 60) return '刚刚'
+  if (sec < 3600) return `${Math.floor(sec / 60)}m 前`
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h 前`
+  return `${Math.floor(sec / 86400)}d 前`
 }
 
 export function fmtUsd(n: number): string {
@@ -120,8 +164,9 @@ export function fmtSessionSpan(fromIso: string, toIso: string, tz: string | null
 
 /** Shift 7×24 UTC activity cells into the configured display timezone (`dow` 0=Sun..6=Sat). */
 export function shiftActivityGrid(
-  cells: { dow: number; hour: number; tokens: number }[],
+  cells: { dow: number; hour: number; tokens: number; cost_usd?: number }[],
   tz: string | null = DEFAULT_TZ,
+  metric: Metric = 'tokens',
 ): number[][] {
   const g = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => 0))
   const off = Math.round(tzOffsetMinutes(tz) / 60)
@@ -130,7 +175,8 @@ export function shiftActivityGrid(
     const hour = ((Number(c.hour) % 24) + 24) % 24
     let idx = dow * 24 + hour + off
     idx = ((idx % 168) + 168) % 168
-    g[Math.floor(idx / 24)][idx % 24] += Number(c.tokens) || 0
+    const val = metric === 'cost' ? Number(c.cost_usd) || 0 : Number(c.tokens) || 0
+    g[Math.floor(idx / 24)][idx % 24] += val
   }
   return g
 }
