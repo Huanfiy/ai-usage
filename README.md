@@ -6,13 +6,14 @@
 [![Release](https://img.shields.io/github/v/release/Huanfiy/ai-usage)](https://github.com/Huanfiy/ai-usage/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-![看板：用量、费用估算、趋势与分时活跃](docs/assets/dashboard.png)
+![看板：用量、费用估算、趋势、活跃热力图与多维分布](docs/assets/dashboard.png)
 
 ## 它做什么
 
 - **只读采集**：解析本机日志，不上报 prompt、补全或源码
 - **两套二进制**：`ai-usage-agent` 采集，`ai-usage-dash` 看板，可分开部署
 - **多机聚合**：看板一台，各宿主机 agent 向外推送
+- **多维可见性**：KPI 环比与缓存省钱估算、多模式趋势图、分时与日历热力图、四维分布联动筛选与 CSV/JSON 导出
 - **费用是估算**：查询时叠加价目快照，不是账单
 
 ## 快速体验
@@ -50,6 +51,8 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 **采集源**：Claude Code、Codex、Grok、Pi、Agy、Cursor。Cursor 按账号幂等，不按机器累加。计入边界见 [docs/design/parser-boundaries.md](docs/design/parser-boundaries.md)。
 
+**看板**：提供估算费用（含周期环比与按月折算）、Token 构成、Prompt 缓存命中与省钱估算、多模式趋势图（支持缩放与日柱下钻）、7×24 自适应分时热力图、半年/一年日历活跃图、四维分布联动筛选（模型附有效均价与效率透视）、可排序搜索的会话列表、全局显示时区（CST/UTC）、URL 状态同步、CSV/JSON 导出，以及独立的 Cursor 套餐页。
+
 **自身文件**：只走 XDG（`~/.config/ai-usage`、`~/.local/share/ai-usage`），可用 `--config` / `--data-dir` 改。不写 `~/.claude`、`~/.codex` 等工具目录。
 
 **看板暴露**：默认绑回环 `127.0.0.1:3847`。绑非回环须设 `ui_token`，或加 `--behind-proxy`。
@@ -60,7 +63,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 **升级**：新增采集源时先升级 dash，再升级 agent。旧 dash 会忽略未知来源；若反向升级，升级 dash 后须执行 `ai-usage-agent sync --full` 补报会话。
 
-**开发**：本机入口 `./run.sh`。架构与约束见 [docs/design/architecture.md](docs/design/architecture.md)。
+**开发与部署**：本机入口 `./run.sh`（含 `dev` / `build` / `test` / `deploy`；远端部署目标通过 `AI_USAGE_DASH_HOST` 与 `AI_USAGE_DASH_URL` 环境变量注入）。架构与约束见 [docs/design/architecture.md](docs/design/architecture.md)。
 
 ## 现状与后续
 
