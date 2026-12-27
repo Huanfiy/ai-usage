@@ -25,6 +25,12 @@ def fetch() -> dict:
     raise SystemExit("拉取上游价目表失败:\n  " + "\n  ".join(errors))
 
 
+TIER_THRESHOLDS = (
+    (200_000, "200k"),
+    (272_000, "272k"),
+)
+
+
 def main() -> None:
     data = fetch()
     models = {}
@@ -35,7 +41,9 @@ def main() -> None:
         out = value.get("output_cost_per_token")
         if inp is None and out is None:
             continue
-        row = {"input": float(inp or 0), "output": float(out or 0)}
+        base_inp = float(inp or 0)
+        base_out = float(out or 0)
+        row = {"input": base_inp, "output": base_out}
         cr = value.get("cache_read_input_token_cost") or value.get("input_cost_per_token_cache_hit")
         cw = value.get("cache_creation_input_token_cost")
         rs = value.get("output_cost_per_reasoning_token")
@@ -45,6 +53,29 @@ def main() -> None:
             row["cache_write"] = float(cw)
         if rs is not None:
             row["reasoning"] = float(rs)
+        tiers = []
+        for min_ctx, tag in TIER_THRESHOLDS:
+            t_inp = value.get(f"input_cost_per_token_above_{tag}_tokens")
+            t_out = value.get(f"output_cost_per_token_above_{tag}_tokens")
+            if t_inp is None and t_out is None:
+                continue
+            tier = {
+                "min_context_tokens": min_ctx,
+                "input": float(base_inp if t_inp is None else t_inp),
+                "output": float(base_out if t_out is None else t_out),
+            }
+            t_cr = value.get(f"cache_read_input_token_cost_above_{tag}_tokens")
+            t_cw = value.get(f"cache_creation_input_token_cost_above_{tag}_tokens")
+            t_rs = value.get(f"output_cost_per_reasoning_token_above_{tag}_tokens")
+            if t_cr is not None:
+                tier["cache_read"] = float(t_cr)
+            if t_cw is not None:
+                tier["cache_write"] = float(t_cw)
+            if t_rs is not None:
+                tier["reasoning"] = float(t_rs)
+            tiers.append(tier)
+        if tiers:
+            row["tiers"] = tiers
         models[key] = row
     payload = {
         "source": URL,

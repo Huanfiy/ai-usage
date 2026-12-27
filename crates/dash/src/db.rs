@@ -98,6 +98,20 @@ CREATE TABLE IF NOT EXISTS daily_rollups (
   total_tokens INTEGER NOT NULL,
   PRIMARY KEY (day, host_id, source, model, project)
 );
+CREATE TABLE IF NOT EXISTS usage_bucket_tiers (
+  host_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  model TEXT NOT NULL,
+  project TEXT NOT NULL,
+  bucket_start TEXT NOT NULL,
+  min_context_tokens INTEGER NOT NULL,
+  input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  cache_read_input_tokens INTEGER NOT NULL,
+  cache_creation_input_tokens INTEGER NOT NULL,
+  reasoning_output_tokens INTEGER NOT NULL,
+  PRIMARY KEY (host_id, source, model, project, bucket_start, min_context_tokens)
+);
 CREATE TABLE IF NOT EXISTS cursor_account_usage (
   account_hash TEXT PRIMARY KEY,
   account_label TEXT NOT NULL,
@@ -131,6 +145,8 @@ CREATE INDEX IF NOT EXISTS idx_join_status ON join_requests(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_buckets_start ON usage_buckets(bucket_start);
 CREATE INDEX IF NOT EXISTS idx_buckets_host ON usage_buckets(host_id, bucket_start);
 CREATE INDEX IF NOT EXISTS idx_rollups_day ON daily_rollups(day);
+CREATE INDEX IF NOT EXISTS idx_bucket_tiers_start ON usage_bucket_tiers(bucket_start);
+CREATE INDEX IF NOT EXISTS idx_bucket_tiers_host ON usage_bucket_tiers(host_id, bucket_start);
 CREATE INDEX IF NOT EXISTS idx_sessions_last ON usage_sessions(last_message_at);
 "#;
 
@@ -281,6 +297,10 @@ pub fn delete_host(conn: &Connection, host_id: &str) -> Result<DeleteHostOutcome
     let tx = conn.unchecked_transaction()?;
     tx.execute(
         "DELETE FROM usage_buckets WHERE host_id = ?1",
+        params![host_id],
+    )?;
+    tx.execute(
+        "DELETE FROM usage_bucket_tiers WHERE host_id = ?1",
         params![host_id],
     )?;
     tx.execute(
@@ -550,6 +570,7 @@ mod tests {
             total_tokens: tokens,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         }
     }
 
@@ -568,6 +589,7 @@ mod tests {
             total_tokens: tokens,
             account_hash: hash.into(),
             account_label: "a@x.com".into(),
+            context_tiers: Vec::new(),
         }
     }
 

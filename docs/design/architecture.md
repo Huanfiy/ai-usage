@@ -63,7 +63,7 @@ mindmap
 
 两条轨道用途不同：
 
-- **Bucket**（30 min 窗）：费用与趋势的计量单元。维度为 `source × model × project × bucket_start`。`cache_read` 与 `cache_creation` 必须分字段——Anthropic `cache_creation` 约基价 1.25×、`cache_read` 约 0.1×，单价差 12.5 倍，合并入库后费用无法回补。无 `cache_creation` 概念的源（如 Codex）该字段为 0。
+- **Bucket**（30 min 窗）：费用与趋势的计量单元。维度为 `source × model × project × bucket_start`。`cache_read` 与 `cache_creation` 必须分字段——Anthropic `cache_creation` 约基价 1.25×、`cache_read` 约 0.1×，单价差 12.5 倍，合并入库后费用无法回补。无 `cache_creation` 概念的源（如 Codex）该字段为 0。可选附带 `context_tiers`（additive 子集字段，`schema_version` 仍为 1），仅当桶内存在单次请求上下文（`input + cache_read + cache_creation`）严格超过固定档线 `200_000` 或 `272_000` 时上报对应子集（`(200k, 272k]` 归 `200_000`，`>272k` 归 `272_000`）；顶层五项仍为桶总量，不影响活窗口保护与双向兼容。
 - **Session**：活跃度与明细列表。时间、条数与 token 分项（与 Bucket 五项同口径），没有正文。`project` 仅为目录名；采集端可关闭上传，看板也可强制显示为 `unknown`。Cursor 无 session。Codex fork / sub-agent、Pi / Agy 派生会话仍出条目，token 为 0。
 - **Cursor 账号套餐快照**（`cursor_accounts`，additive 可选字段，schema_version 仍为 1）：agent 在 Cursor 档同步时对每个已加入账号拉 `usage-summary` 与 Bot/Sand 配额，归一化成数字（API / Auto / Bot 百分比、本账期总消耗、账期、重置时刻、`fetched_at`）随 ingest 上报，不含凭证与原始响应；web 型凭证调不了原生 RPC，Bot 字段留空。dash 按 `account_hash` 只存最新一份（`fetched_at` 新者胜，多机上报自动收敛），在独立的 Cursor 页展示，不参与费用与趋势。卡片可归档：手动归档写 `archived_at` 落库（快照上报不解归档，只有归档之后的新用量桶自动恢复）；快照超过 `cursor_stale_days`（dash.toml，默认 7 天）未更新的账号在 UI 自动折叠到「已归档」区，来新快照即回活跃。Cursor 的 token 桶另有每账号「统计起始」固定 cutoff（默认加入时刻，可改全部历史），避免全量 CSV 过统计。
 
@@ -124,7 +124,7 @@ sequenceDiagram
 
 采集端**不上报费用**。历史 token 行不因改价而重写。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。这是估算，不是账单。
 
-权威默认源为 LiteLLM 价目表（MIT）：构建期裁成精简快照并嵌入看板，`serve` 不依赖网络。快照由 `scripts/update-pricing-snapshot.py` 从 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` 生成（GitHub raw 不通时回退 jsDelivr 镜像），随代码入库；`./run.sh build musl` 发版前自动刷新（CI 从已提交的快照构建，不刷新），所以发布产物自带当时的价目，看板主机不需要外网。
+权威默认源为 LiteLLM 价目表（MIT）：构建期裁成精简快照并嵌入看板，`serve` 不依赖网络。快照由 `scripts/update-pricing-snapshot.py` 从 `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` 生成（GitHub raw 不通时回退 jsDelivr 镜像），随代码入库；`./run.sh build musl` 发版前自动刷新（CI 从已提交的快照构建，不刷新），所以发布产物自带当时的价目，看板主机不需要外网。价目表除基础五项外，仅保留标准按量长上下文阶梯（`*_above_200k_tokens` 与 `*_above_272k_tokens`），不解析 `batches / flex / priority / ultrafast / above_1hr` 及媒体阶梯；看板仅在单张稀疏附表 `usage_bucket_tiers` 中记录高档子集（不另建日汇总附表），查询时按「基础价(总量) + Σ(档位价 − 基础价)(高档子集)」叠加，模型无对应阶梯时差额自动为 0（`cache_savings_usd` 仍按基础价估算）。升级顺序建议先升看板再升采集端（反序升级后补算阶梯价可手动执行一次 `sync --full`）；新旧采集端混用同一桶时，若五项 token 完全相同且来包无 `context_tiers`，保留已有阶梯不被抹掉。
 
 发版间隙只在手动操作时刷新，所有方式写同一份数据目录缓存：
 

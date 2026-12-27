@@ -24,6 +24,14 @@ impl OldBucket {
             + self.cache_creation_input_tokens
             + self.reasoning_output_tokens
     }
+
+    fn same_tokens(&self, b: &UsageBucket) -> bool {
+        self.input_tokens == b.input_tokens
+            && self.output_tokens == b.output_tokens
+            && self.cache_read_input_tokens == b.cache_read_input_tokens
+            && self.cache_creation_input_tokens == b.cache_creation_input_tokens
+            && self.reasoning_output_tokens == b.reasoning_output_tokens
+    }
 }
 
 pub fn ingest(
@@ -206,6 +214,8 @@ fn upsert_bucket(conn: &Connection, host_id: &str, b: &UsageBucket, now: &str) -
         )
         .optional()?;
 
+    let preserve_tiers =
+        old.as_ref().is_some_and(|o| o.same_tokens(b)) && b.context_tiers.is_empty();
     if let Some(old) = &old {
         if old.score() > b.token_score() {
             return Ok(Upsert::Protected);
@@ -251,11 +261,56 @@ fn upsert_bucket(conn: &Connection, host_id: &str, b: &UsageBucket, now: &str) -
         total_tokens: b.total_tokens,
     };
     apply_rollup(conn, host_id, b, 1, &fresh)?;
+    if !preserve_tiers {
+        replace_bucket_tiers(conn, host_id, b, &start, old.is_some())?;
+    }
     Ok(if old.is_some() {
         Upsert::Replaced
     } else {
         Upsert::Inserted
     })
+}
+
+fn replace_bucket_tiers(
+    conn: &Connection,
+    host_id: &str,
+    b: &UsageBucket,
+    start: &str,
+    had_old: bool,
+) -> Result<()> {
+    if had_old {
+        conn.execute(
+            "DELETE FROM usage_bucket_tiers
+             WHERE host_id=?1 AND source=?2 AND model=?3 AND project=?4 AND bucket_start=?5",
+            params![host_id, b.source, b.model, b.project, start],
+        )?;
+    }
+    if b.context_tiers.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO usage_bucket_tiers(
+            host_id, source, model, project, bucket_start, min_context_tokens,
+            input_tokens, output_tokens, cache_read_input_tokens,
+            cache_creation_input_tokens, reasoning_output_tokens)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+    )?;
+    for t in &b.context_tiers {
+        stmt.execute(params![
+            host_id,
+            b.source,
+            b.model,
+            b.project,
+            start,
+            t.min_context_tokens,
+            t.input_tokens,
+            t.output_tokens,
+            t.cache_read_input_tokens,
+            t.cache_creation_input_tokens,
+            t.reasoning_output_tokens,
+        ])?;
+    }
+    Ok(())
 }
 
 fn apply_rollup(
@@ -363,6 +418,7 @@ mod tests {
             total_tokens: tokens,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         }
     }
 
@@ -600,6 +656,7 @@ mod tests {
             total_tokens: tokens,
             account_hash: hash.into(),
             account_label: label.into(),
+            context_tiers: Vec::new(),
         }
     }
 
@@ -916,6 +973,74 @@ mod tests {
                 |r| r.get(0),
             )?;
             assert_eq!(name2, "b@y.com");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn context_tiers_backfill_preserve_and_replace_cleanly() {
+        use ai_usage_protocol::ContextTierTokens;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.sqlite")).unwrap();
+        db.with(|c| {
+            // Round 1: legacy agent uploads flat bucket without tiers.
+            let mut b = sample_bucket(500_000);
+            b.output_tokens = 10_000;
+            b.total_tokens = 510_000;
+            let r1 = ingest_one(c, "host1", "pc", vec![b.clone()]);
+            assert_eq!(r1.ingested, 1);
+
+            // Round 2: upgraded agent re-uploads same total_tokens WITH >272k tier.
+            b.context_tiers = vec![ContextTierTokens {
+                min_context_tokens: 272_000,
+                input_tokens: 300_000,
+                output_tokens: 6_000,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+            }];
+            let r2 = ingest_one(c, "host1", "pc", vec![b.clone()]);
+            assert_eq!(r2.ingested, 1);
+            assert_eq!(r2.protected.buckets, 0);
+
+            // Round 3: mixed-version peer (e.g. old agent on shared Cursor account)
+            // re-uploads identical 5 token counts with empty context_tiers -> keeps tiers!
+            let mut old_peer = b.clone();
+            old_peer.context_tiers.clear();
+            let r3 = ingest_one(c, "host1", "pc", vec![old_peer]);
+            assert_eq!(r3.ingested, 1);
+            let preserved_in: i64 = c.query_row(
+                "SELECT SUM(input_tokens) FROM usage_bucket_tiers",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(preserved_in, 300_000);
+
+            // Round 4: live bucket grows; tiers replace cleanly.
+            b.input_tokens = 900_000;
+            b.output_tokens = 20_000;
+            b.total_tokens = 920_000;
+            b.context_tiers[0].input_tokens = 700_000;
+            b.context_tiers[0].output_tokens = 16_000;
+            ingest_one(c, "host1", "pc", vec![b.clone()]);
+
+            // Round 5: stale smaller snapshot is rejected by live-window protection.
+            let mut stale = sample_bucket(100_000);
+            stale.context_tiers = vec![ContextTierTokens {
+                min_context_tokens: 272_000,
+                input_tokens: 50_000,
+                ..ContextTierTokens::default()
+            }];
+            let r5 = ingest_one(c, "host1", "pc", vec![stale]);
+            assert_eq!(r5.protected.buckets, 1);
+
+            let bucket_tier_in: i64 = c.query_row(
+                "SELECT SUM(input_tokens) FROM usage_bucket_tiers",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(bucket_tier_in, 700_000);
             Ok(())
         })
         .unwrap();

@@ -113,6 +113,47 @@ fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
 
+/// Fixed lower-bound context-length thresholds (in tokens) tracked by
+/// single-request parsers. Request context is `input + cache_read + cache_creation`:
+/// `(200_000, 272_000]` -> `200_000`; `> 272_000` -> `272_000`.
+pub const CONTEXT_TIER_THRESHOLDS: &[i64] = &[200_000, 272_000];
+
+/// Returns the highest configured tier threshold strictly exceeded by `context_tokens`.
+pub fn context_tier_for(context_tokens: i64) -> Option<i64> {
+    CONTEXT_TIER_THRESHOLDS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&threshold| context_tokens > threshold)
+}
+
+/// Subset of a bucket's tokens originating from requests whose context size
+/// exceeded `min_context_tokens` (and stayed at or below the next higher tier).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextTierTokens {
+    pub min_context_tokens: i64,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_input_tokens: i64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: i64,
+    #[serde(default)]
+    pub reasoning_output_tokens: i64,
+}
+
+impl ContextTierTokens {
+    pub fn total_tokens(&self) -> i64 {
+        self.input_tokens
+            + self.output_tokens
+            + self.cache_read_input_tokens
+            + self.cache_creation_input_tokens
+            + self.reasoning_output_tokens
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageBucket {
     pub source: String,
@@ -137,6 +178,10 @@ pub struct UsageBucket {
     /// Display label for the account row (email, else a short hash).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub account_label: String,
+    /// Optional breakdown of tokens from requests above long-context thresholds.
+    /// Strictly a subset of the top-level bucket totals; empty for standard-only buckets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_tiers: Vec<ContextTierTokens>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,6 +227,14 @@ impl UsageBucket {
         self.reasoning_output_tokens = self.reasoning_output_tokens.max(0);
         self.total_tokens = self.token_score();
         self.bucket_start = round_to_half_hour(self.bucket_start);
+        self.context_tiers = normalize_context_tiers(
+            std::mem::take(&mut self.context_tiers),
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+            self.reasoning_output_tokens,
+        );
         self
     }
 
@@ -219,14 +272,32 @@ impl UsageBucket {
     }
 
     pub fn content_hash(&self) -> String {
-        hash_parts(&[
-            &self.input_tokens.to_string(),
-            &self.output_tokens.to_string(),
-            &self.cache_read_input_tokens.to_string(),
-            &self.cache_creation_input_tokens.to_string(),
-            &self.reasoning_output_tokens.to_string(),
-            &self.total_tokens.to_string(),
-        ])
+        let base = [
+            self.input_tokens.to_string(),
+            self.output_tokens.to_string(),
+            self.cache_read_input_tokens.to_string(),
+            self.cache_creation_input_tokens.to_string(),
+            self.reasoning_output_tokens.to_string(),
+            self.total_tokens.to_string(),
+        ];
+        if self.context_tiers.is_empty() {
+            let refs: Vec<&str> = base.iter().map(String::as_str).collect();
+            return hash_parts(&refs);
+        }
+        let mut parts: Vec<String> = base.into_iter().collect();
+        for t in &self.context_tiers {
+            parts.push(format!(
+                "tier:{}:{}:{}:{}:{}:{}",
+                t.min_context_tokens,
+                t.input_tokens,
+                t.output_tokens,
+                t.cache_read_input_tokens,
+                t.cache_creation_input_tokens,
+                t.reasoning_output_tokens,
+            ));
+        }
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        hash_parts(&refs)
     }
 }
 
@@ -425,6 +496,62 @@ pub fn normalize_timezone(raw: &str) -> Option<String> {
     Some(t.to_string())
 }
 
+fn normalize_context_tiers(
+    tiers: Vec<ContextTierTokens>,
+    mut rem_input: i64,
+    mut rem_output: i64,
+    mut rem_cache_read: i64,
+    mut rem_cache_creation: i64,
+    mut rem_reasoning: i64,
+) -> Vec<ContextTierTokens> {
+    if tiers.is_empty() {
+        return Vec::new();
+    }
+    let mut merged: std::collections::BTreeMap<i64, ContextTierTokens> =
+        std::collections::BTreeMap::new();
+    for t in tiers {
+        if t.min_context_tokens <= 0 {
+            continue;
+        }
+        let e = merged
+            .entry(t.min_context_tokens)
+            .or_insert_with(|| ContextTierTokens {
+                min_context_tokens: t.min_context_tokens,
+                ..ContextTierTokens::default()
+            });
+        e.input_tokens = e.input_tokens.saturating_add(t.input_tokens.max(0));
+        e.output_tokens = e.output_tokens.saturating_add(t.output_tokens.max(0));
+        e.cache_read_input_tokens = e
+            .cache_read_input_tokens
+            .saturating_add(t.cache_read_input_tokens.max(0));
+        e.cache_creation_input_tokens = e
+            .cache_creation_input_tokens
+            .saturating_add(t.cache_creation_input_tokens.max(0));
+        e.reasoning_output_tokens = e
+            .reasoning_output_tokens
+            .saturating_add(t.reasoning_output_tokens.max(0));
+    }
+    // Clamp from highest tier down so tier sums never exceed the bucket totals.
+    let mut out = Vec::with_capacity(merged.len());
+    for (_, mut t) in merged.into_iter().rev() {
+        t.input_tokens = t.input_tokens.min(rem_input);
+        rem_input -= t.input_tokens;
+        t.output_tokens = t.output_tokens.min(rem_output);
+        rem_output -= t.output_tokens;
+        t.cache_read_input_tokens = t.cache_read_input_tokens.min(rem_cache_read);
+        rem_cache_read -= t.cache_read_input_tokens;
+        t.cache_creation_input_tokens = t.cache_creation_input_tokens.min(rem_cache_creation);
+        rem_cache_creation -= t.cache_creation_input_tokens;
+        t.reasoning_output_tokens = t.reasoning_output_tokens.min(rem_reasoning);
+        rem_reasoning -= t.reasoning_output_tokens;
+        if t.total_tokens() > 0 {
+            out.push(t);
+        }
+    }
+    out.reverse();
+    out
+}
+
 fn clamp_nonempty(s: &str, max: usize) -> String {
     let t = clamp(s, max);
     if t.is_empty() {
@@ -471,6 +598,7 @@ mod tests {
             total_tokens: 0,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         }
         .normalize();
         assert_eq!(b.content_hash(), b.clone().content_hash());
@@ -551,6 +679,7 @@ mod tests {
             total_tokens: 0,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         };
         let machine = b.client_key();
         b.account_hash = account_hash_from_sub("acct-a");
@@ -608,9 +737,69 @@ mod tests {
             total_tokens: 0,
             account_hash: "x".repeat(80),
             account_label: "y".repeat(250),
+            context_tiers: Vec::new(),
         }
         .normalize();
         assert_eq!(b.account_hash.chars().count(), 64);
         assert_eq!(b.account_label.chars().count(), 200);
+    }
+
+    #[test]
+    fn context_tiers_normalize_clamp_and_hash() {
+        assert_eq!(context_tier_for(200_000), None);
+        assert_eq!(context_tier_for(200_001), Some(200_000));
+        assert_eq!(context_tier_for(272_000), Some(200_000));
+        assert_eq!(context_tier_for(272_001), Some(272_000));
+
+        let ts = DateTime::parse_from_rfc3339("2026-01-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let base = UsageBucket {
+            source: SOURCE_PI.into(),
+            model: "gpt-6.3-astra".into(),
+            project: "demo".into(),
+            bucket_start: ts,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 500_000,
+            cache_creation_input_tokens: 0,
+            reasoning_output_tokens: 10,
+            total_tokens: 0,
+            account_hash: String::new(),
+            account_label: String::new(),
+            context_tiers: Vec::new(),
+        }
+        .normalize();
+        let mut with_tiers = base.clone();
+        with_tiers.context_tiers = vec![
+            ContextTierTokens {
+                min_context_tokens: 272_000,
+                input_tokens: 80,
+                output_tokens: 40,
+                cache_read_input_tokens: 400_000,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 5,
+            },
+            // Duplicate threshold merges; excess over bucket total is clamped.
+            ContextTierTokens {
+                min_context_tokens: 200_000,
+                input_tokens: 999,
+                output_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 0,
+            },
+        ];
+        with_tiers = with_tiers.normalize();
+        assert_eq!(with_tiers.context_tiers.len(), 2);
+        assert_eq!(with_tiers.context_tiers[0].min_context_tokens, 200_000);
+        assert_eq!(with_tiers.context_tiers[0].input_tokens, 20);
+        assert_eq!(with_tiers.context_tiers[1].min_context_tokens, 272_000);
+        assert_eq!(with_tiers.context_tiers[1].input_tokens, 80);
+        assert_ne!(base.content_hash(), with_tiers.content_hash());
+
+        // Standard-only buckets omit `context_tiers` on the wire.
+        let json = serde_json::to_string(&base).unwrap();
+        assert!(!json.contains("context_tiers"));
     }
 }

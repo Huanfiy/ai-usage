@@ -17,7 +17,35 @@ pub struct PriceBookFile {
     pub models: HashMap<String, ModelPrice>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ContextTierPrice {
+    pub min_context_tokens: i64,
+    #[serde(default)]
+    pub input: f64,
+    #[serde(default)]
+    pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<f64>,
+}
+
+impl ContextTierPrice {
+    fn cost_usd(&self, tokens: TokenSlice) -> f64 {
+        rates_cost_usd(
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.reasoning,
+            tokens,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ModelPrice {
     #[serde(default)]
     pub input: f64,
@@ -29,22 +57,43 @@ pub struct ModelPrice {
     pub cache_write: Option<f64>,
     #[serde(default)]
     pub reasoning: Option<f64>,
+    /// Context-length tiered rates sorted ascending by `min_context_tokens`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<ContextTierPrice>,
+}
+
+fn rates_cost_usd(
+    input: f64,
+    output: f64,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    reasoning: Option<f64>,
+    tokens: TokenSlice,
+) -> f64 {
+    let cache_read = cache_read.unwrap_or(input * 0.1);
+    let cache_write = cache_write.unwrap_or(input * 1.25);
+    let reasoning = reasoning.unwrap_or(output);
+    tokens.input as f64 * input
+        + tokens.output as f64 * output
+        + tokens.cache_read as f64 * cache_read
+        + tokens.cache_write as f64 * cache_write
+        + tokens.reasoning as f64 * reasoning
 }
 
 impl ModelPrice {
-    pub fn cost_usd(self, tokens: TokenSlice) -> f64 {
-        let cache_read = self.cache_read.unwrap_or(self.input * 0.1);
-        let cache_write = self.cache_write.unwrap_or(self.input * 1.25);
-        let reasoning = self.reasoning.unwrap_or(self.output);
-        tokens.input as f64 * self.input
-            + tokens.output as f64 * self.output
-            + tokens.cache_read as f64 * cache_read
-            + tokens.cache_write as f64 * cache_write
-            + tokens.reasoning as f64 * reasoning
+    pub fn cost_usd(&self, tokens: TokenSlice) -> f64 {
+        rates_cost_usd(
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.reasoning,
+            tokens,
+        )
     }
 
     /// Net USD saved by prompt caching compared to billing cached input at base input rate.
-    pub fn cache_savings_usd(self, tokens: TokenSlice) -> f64 {
+    pub fn cache_savings_usd(&self, tokens: TokenSlice) -> f64 {
         if self.input <= 0.0 || (tokens.cache_read == 0 && tokens.cache_write == 0) {
             return 0.0;
         }
@@ -52,6 +101,22 @@ impl ModelPrice {
         let cache_write = self.cache_write.unwrap_or(self.input * 1.25);
         tokens.cache_read as f64 * (self.input - cache_read)
             - tokens.cache_write as f64 * (cache_write - self.input)
+    }
+
+    /// Highest tier whose `min_context_tokens <= band`, if any.
+    pub fn tier_for(&self, min_context_tokens: i64) -> Option<&ContextTierPrice> {
+        self.tiers
+            .iter()
+            .filter(|t| t.min_context_tokens <= min_context_tokens)
+            .max_by_key(|t| t.min_context_tokens)
+    }
+
+    /// Incremental USD surcharge above base rate for tokens billed in `min_context_tokens` band.
+    pub fn tier_cost_delta_usd(&self, min_context_tokens: i64, tokens: TokenSlice) -> f64 {
+        let Some(tier) = self.tier_for(min_context_tokens) else {
+            return 0.0;
+        };
+        tier.cost_usd(tokens) - self.cost_usd(tokens)
     }
 }
 
@@ -125,14 +190,14 @@ impl PriceBook {
 
     pub fn lookup(&self, model: &str) -> Option<ModelPrice> {
         if let Ok(cache) = self.lookup_cache.read() {
-            if let Some(&hit) = cache.get(model) {
-                return hit;
+            if let Some(hit) = cache.get(model) {
+                return hit.clone();
             }
         }
-        let resolved = self.lookup_uncached(model).copied();
+        let resolved = self.lookup_uncached(model).cloned();
         if let Ok(mut cache) = self.lookup_cache.write() {
             if cache.len() < LOOKUP_CACHE_LIMIT {
-                cache.insert(model.to_string(), resolved);
+                cache.insert(model.to_string(), resolved.clone());
             }
         }
         resolved
@@ -340,6 +405,8 @@ pub fn parse_import(raw: &[u8]) -> Result<PriceBookFile> {
     Ok(file)
 }
 
+const LITELLM_TIER_THRESHOLDS: &[(i64, &str)] = &[(200_000, "200k"), (272_000, "272k")];
+
 fn parse_litellm(raw: &serde_json::Value) -> Result<HashMap<String, ModelPrice>> {
     let obj = raw
         .as_object()
@@ -354,11 +421,43 @@ fn parse_litellm(raw: &serde_json::Value) -> Result<HashMap<String, ModelPrice>>
         if input.is_none() && output.is_none() {
             continue;
         }
+        let base_input = input.unwrap_or(0.0);
+        let base_output = output.unwrap_or(0.0);
+        let mut tiers = Vec::new();
+        for &(min_context_tokens, tag) in LITELLM_TIER_THRESHOLDS {
+            let t_in = v
+                .get(&format!("input_cost_per_token_above_{tag}_tokens"))
+                .and_then(|x| x.as_f64());
+            let t_out = v
+                .get(&format!("output_cost_per_token_above_{tag}_tokens"))
+                .and_then(|x| x.as_f64());
+            if t_in.is_none() && t_out.is_none() {
+                continue;
+            }
+            tiers.push(ContextTierPrice {
+                min_context_tokens,
+                input: t_in.unwrap_or(base_input),
+                output: t_out.unwrap_or(base_output),
+                cache_read: v
+                    .get(&format!("cache_read_input_token_cost_above_{tag}_tokens"))
+                    .and_then(|x| x.as_f64()),
+                cache_write: v
+                    .get(&format!(
+                        "cache_creation_input_token_cost_above_{tag}_tokens"
+                    ))
+                    .and_then(|x| x.as_f64()),
+                reasoning: v
+                    .get(&format!(
+                        "output_cost_per_reasoning_token_above_{tag}_tokens"
+                    ))
+                    .and_then(|x| x.as_f64()),
+            });
+        }
         models.insert(
             k.clone(),
             ModelPrice {
-                input: input.unwrap_or(0.0),
-                output: output.unwrap_or(0.0),
+                input: base_input,
+                output: base_output,
                 cache_read: v
                     .get("cache_read_input_token_cost")
                     .or_else(|| v.get("input_cost_per_token_cache_hit"))
@@ -369,6 +468,7 @@ fn parse_litellm(raw: &serde_json::Value) -> Result<HashMap<String, ModelPrice>>
                 reasoning: v
                     .get("output_cost_per_reasoning_token")
                     .and_then(|x| x.as_f64()),
+                tiers,
             },
         );
     }
@@ -545,5 +645,47 @@ mod tests {
                 p.input * 1_000_000.0
             );
         }
+    }
+
+    #[test]
+    fn parses_litellm_context_tiers_and_computes_delta() {
+        let raw = serde_json::json!({
+            "gpt-6.3-astra": {
+                "input_cost_per_token": 8e-6,
+                "output_cost_per_token": 40e-6,
+                "cache_read_input_token_cost": 4e-7,
+                "input_cost_per_token_above_272k_tokens": 16e-6,
+                "output_cost_per_token_above_272k_tokens": 60e-6,
+                "cache_read_input_token_cost_above_272k_tokens": 8e-7
+            },
+            "gemini-2.5-pro": {
+                "input_cost_per_token": 1.25e-6,
+                "output_cost_per_token": 10e-6,
+                "cache_read_input_token_cost": 1.25e-7,
+                "input_cost_per_token_above_200k_tokens": 2.5e-6,
+                "output_cost_per_token_above_200k_tokens": 15e-6,
+                "cache_read_input_token_cost_above_200k_tokens": 2.5e-7
+            }
+        });
+        let file = parse_import(raw.to_string().as_bytes()).unwrap();
+        let astra = &file.models["gpt-6.3-astra"];
+        assert_eq!(astra.tiers.len(), 1);
+        assert_eq!(astra.tiers[0].min_context_tokens, 272_000);
+        let slice = TokenSlice {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+            reasoning: 0,
+        };
+        // Band 200k has no tier on gpt-6.3-astra -> zero surcharge.
+        assert_eq!(astra.tier_cost_delta_usd(200_000, slice), 0.0);
+        // Band 272k adds +$8 input + $20 output + $0.40 cache_read = $28.40.
+        assert!((astra.tier_cost_delta_usd(272_000, slice) - 28.4).abs() < 1e-9);
+        // Gemini's 200k tier applies to both 200k and 272k bands.
+        let gem = &file.models["gemini-2.5-pro"];
+        let expected_gem_delta = 1.25 + 5.0 + 0.125;
+        assert!((gem.tier_cost_delta_usd(200_000, slice) - expected_gem_delta).abs() < 1e-9);
+        assert!((gem.tier_cost_delta_usd(272_000, slice) - expected_gem_delta).abs() < 1e-9);
     }
 }

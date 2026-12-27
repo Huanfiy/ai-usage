@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::agg::extract_sessions;
 use crate::cache;
 use crate::util::{
-    attach_session_id, entries_to_buckets, expand_home, file_sig, parse_ts,
+    attach_session_id, entries_to_buckets_without_tiers, expand_home, file_sig, parse_ts,
     project_from_encoded_dir, project_from_path, read_json_value, to_count_opt, FileSig,
     TimingEvent, UsageEntry,
 };
@@ -45,7 +45,7 @@ impl UsageAdapter for GrokAdapter {
             }
         }
         ParseResult {
-            buckets: entries_to_buckets(&entries),
+            buckets: entries_to_buckets_without_tiers(&entries),
             sessions: extract_sessions(&events, &entries),
             skipped: false,
             warnings,

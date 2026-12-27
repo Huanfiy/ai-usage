@@ -387,3 +387,32 @@ fn legacy_v1_without_entry_ids_counts_physical_records_and_v2_is_supported() {
         assert_eq!(total(&parse(&ctx)), 10, "cached reads are identical");
     }
 }
+
+#[test]
+fn long_context_requests_emit_context_tiers_subset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = ctx(&tmp);
+    let path = path(&ctx);
+    let std_msg = json!({"type":"message", "id":"a1", "timestamp":"2026-01-15T10:03:00Z",
+        "message":{"role":"assistant", "provider":"openai-codex", "model":"gpt-6.3-astra",
+        "stopReason":"stop", "usage":{"input":1000, "output":100, "cacheRead":100_000}}});
+    let mid_msg = json!({"type":"message", "id":"a2", "timestamp":"2026-01-15T10:04:00Z",
+        "message":{"role":"assistant", "provider":"openai-codex", "model":"gpt-6.3-astra",
+        "stopReason":"stop", "usage":{"input":1000, "output":100, "cacheRead":220_000}}});
+    let long_msg = json!({"type":"message", "id":"a3", "timestamp":"2026-01-15T10:05:00Z",
+        "message":{"role":"assistant", "provider":"openai-codex", "model":"gpt-6.3-astra",
+        "stopReason":"stop", "usage":{"input":2000, "output":200, "cacheRead":300_000}}});
+    write_log(&path, &[header("s"), user(), std_msg, mid_msg, long_msg]);
+    let r = parse(&ctx);
+    let astra = r.buckets.iter().find(|b| b.model == "gpt-6.3-astra").unwrap();
+    assert_eq!(astra.input_tokens, 4000);
+    assert_eq!(astra.output_tokens, 400);
+    assert_eq!(astra.cache_read_input_tokens, 620_000);
+    assert_eq!(astra.context_tiers.len(), 2);
+    assert_eq!(astra.context_tiers[0].min_context_tokens, 200_000);
+    assert_eq!(astra.context_tiers[0].cache_read_input_tokens, 220_000);
+    assert_eq!(astra.context_tiers[1].min_context_tokens, 272_000);
+    assert_eq!(astra.context_tiers[1].input_tokens, 2000);
+    assert_eq!(astra.context_tiers[1].output_tokens, 200);
+    assert_eq!(astra.context_tiers[1].cache_read_input_tokens, 300_000);
+}

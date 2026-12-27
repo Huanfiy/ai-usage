@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
-use ai_usage_protocol::{round_to_half_hour, UsageBucket};
+use ai_usage_protocol::{
+    context_tier_for, round_to_half_hour, ContextTierTokens, UsageBucket,
+};
 
 pub fn expand_home(value: &str, home: &Path) -> PathBuf {
     let trimmed = value.trim().trim_end_matches(['/', '\\']);
@@ -136,6 +138,16 @@ pub struct TimingEvent {
 }
 
 pub fn entries_to_buckets(entries: &[UsageEntry]) -> Vec<UsageBucket> {
+    entries_to_buckets_inner(entries, true)
+}
+
+/// Aggregates entries without emitting `context_tiers`, for sources whose logs
+/// only expose multi-request turn sums rather than per-request context size.
+pub fn entries_to_buckets_without_tiers(entries: &[UsageEntry]) -> Vec<UsageBucket> {
+    entries_to_buckets_inner(entries, false)
+}
+
+fn entries_to_buckets_inner(entries: &[UsageEntry], track_tiers: bool) -> Vec<UsageBucket> {
     use std::collections::BTreeMap;
     let mut map: BTreeMap<String, UsageBucket> = BTreeMap::new();
     for e in entries {
@@ -160,14 +172,46 @@ pub fn entries_to_buckets(entries: &[UsageEntry]) -> Vec<UsageBucket> {
             total_tokens: 0,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         });
         b.input_tokens += e.input_tokens;
         b.output_tokens += e.output_tokens;
         b.cache_read_input_tokens += e.cache_read_input_tokens;
         b.cache_creation_input_tokens += e.cache_creation_input_tokens;
         b.reasoning_output_tokens += e.reasoning_output_tokens;
+        if track_tiers {
+            let ctx = e
+                .input_tokens
+                .saturating_add(e.cache_read_input_tokens)
+                .saturating_add(e.cache_creation_input_tokens);
+            if let Some(min_ctx) = context_tier_for(ctx) {
+                add_context_tier(&mut b.context_tiers, min_ctx, e);
+            }
+        }
     }
     map.into_values().map(|b| b.normalize()).collect()
+}
+
+fn add_context_tier(tiers: &mut Vec<ContextTierTokens>, min_context_tokens: i64, e: &UsageEntry) {
+    if let Some(existing) = tiers
+        .iter_mut()
+        .find(|t| t.min_context_tokens == min_context_tokens)
+    {
+        existing.input_tokens += e.input_tokens;
+        existing.output_tokens += e.output_tokens;
+        existing.cache_read_input_tokens += e.cache_read_input_tokens;
+        existing.cache_creation_input_tokens += e.cache_creation_input_tokens;
+        existing.reasoning_output_tokens += e.reasoning_output_tokens;
+    } else {
+        tiers.push(ContextTierTokens {
+            min_context_tokens,
+            input_tokens: e.input_tokens,
+            output_tokens: e.output_tokens,
+            cache_read_input_tokens: e.cache_read_input_tokens,
+            cache_creation_input_tokens: e.cache_creation_input_tokens,
+            reasoning_output_tokens: e.reasoning_output_tokens,
+        });
+    }
 }
 
 pub fn attach_session_id(entries: &mut [UsageEntry], session_id: &str) {

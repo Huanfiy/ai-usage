@@ -551,15 +551,20 @@ fn reaggregate(buckets: Vec<UsageBucket>) -> Vec<UsageBucket> {
     for b in buckets {
         let b = b.normalize();
         let key = b.client_key();
-        map.entry(key)
-            .and_modify(|cur| {
+        match map.entry(key) {
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let cur = e.get_mut();
                 cur.input_tokens += b.input_tokens;
                 cur.output_tokens += b.output_tokens;
                 cur.cache_read_input_tokens += b.cache_read_input_tokens;
                 cur.cache_creation_input_tokens += b.cache_creation_input_tokens;
                 cur.reasoning_output_tokens += b.reasoning_output_tokens;
-            })
-            .or_insert(b);
+                cur.context_tiers.extend(b.context_tiers);
+            }
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(b);
+            }
+        }
     }
     map.into_values().map(|b| b.normalize()).collect()
 }

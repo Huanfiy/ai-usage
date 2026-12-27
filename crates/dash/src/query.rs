@@ -23,18 +23,26 @@ impl<'a> PriceResolver<'a> {
         }
     }
 
-    fn lookup(&mut self, model: &str) -> Option<ModelPrice> {
-        if let Some(&hit) = self.cache.get(model) {
-            return hit;
+    fn lookup(&mut self, model: &str) -> Option<&ModelPrice> {
+        if !self.cache.contains_key(model) {
+            let resolved = self.book.lookup(model);
+            self.cache.insert(model.to_string(), resolved);
         }
-        let resolved = self.book.lookup(model);
-        self.cache.insert(model.to_string(), resolved);
-        resolved
+        self.cache.get(model).and_then(|v| v.as_ref())
     }
 
     fn cost_and_savings(&mut self, model: &str, tokens: TokenSlice) -> Option<(f64, f64)> {
         let p = self.lookup(model)?;
         Some((p.cost_usd(tokens), p.cache_savings_usd(tokens)))
+    }
+
+    fn row_cost(&mut self, model: &str, min_context_tokens: i64, tokens: TokenSlice) -> Option<f64> {
+        let p = self.lookup(model)?;
+        Some(if min_context_tokens > 0 {
+            p.tier_cost_delta_usd(min_context_tokens, tokens)
+        } else {
+            p.cost_usd(tokens)
+        })
     }
 }
 
@@ -167,6 +175,8 @@ struct TokenRow {
     /// Raw ingested slug; pricing reads this only.
     billed_model: String,
     project: String,
+    /// `0` for base rows; `> 0` for sparse tier-surcharge delta rows (`total == 0`).
+    min_context_tokens: i64,
     input: i64,
     output: i64,
     cache_read: i64,
@@ -203,47 +213,100 @@ fn push_in(sql: &mut String, params: &mut Vec<String>, col: &str, values: &[Stri
 }
 
 fn scan_grouped_dims(conn: &Connection, f: &QueryFilter) -> Result<Vec<TokenRow>> {
-    let Some((first, end)) = f.full_rollup_days().filter(|_| f.use_rollups()) else {
-        return scan_table_grouped_dims(
+    let mut rows = if let Some((first, end)) = f.full_rollup_days().filter(|_| f.use_rollups()) {
+        let mut out = scan_table_grouped_dims(
+            conn,
+            f,
+            "daily_rollups",
+            "day",
+            &first.to_string(),
+            &end.to_string(),
+        )?;
+        let head_end = day_start(first);
+        if f.from < head_end {
+            out.extend(scan_table_grouped_dims(
+                conn,
+                f,
+                "usage_buckets",
+                "bucket_start",
+                &f.from.to_rfc3339(),
+                &head_end.to_rfc3339(),
+            )?);
+        }
+        let tail_start = day_start(end);
+        if tail_start < f.to {
+            out.extend(scan_table_grouped_dims(
+                conn,
+                f,
+                "usage_buckets",
+                "bucket_start",
+                &tail_start.to_rfc3339(),
+                &f.to.to_rfc3339(),
+            )?);
+        }
+        out
+    } else {
+        scan_table_grouped_dims(
             conn,
             f,
             "usage_buckets",
             "bucket_start",
             &f.from.to_rfc3339(),
             &f.to.to_rfc3339(),
-        );
+        )?
     };
-    let mut rows = scan_table_grouped_dims(
-        conn,
-        f,
-        "daily_rollups",
-        "day",
-        &first.to_string(),
-        &end.to_string(),
-    )?;
-    let head_end = day_start(first);
-    if f.from < head_end {
-        rows.extend(scan_table_grouped_dims(
-            conn,
-            f,
-            "usage_buckets",
-            "bucket_start",
-            &f.from.to_rfc3339(),
-            &head_end.to_rfc3339(),
-        )?);
-    }
-    let tail_start = day_start(end);
-    if tail_start < f.to {
-        rows.extend(scan_table_grouped_dims(
-            conn,
-            f,
-            "usage_buckets",
-            "bucket_start",
-            &tail_start.to_rfc3339(),
-            &f.to.to_rfc3339(),
-        )?);
-    }
+    rows.extend(scan_tier_dims(conn, f)?);
     Ok(rows)
+}
+
+fn scan_tier_dims(conn: &Connection, f: &QueryFilter) -> Result<Vec<TokenRow>> {
+    let project_select = if f.hide_projects {
+        "'unknown'"
+    } else {
+        "project"
+    };
+    let group_by = if f.hide_projects {
+        "host_id, source, model, min_context_tokens"
+    } else {
+        "host_id, source, model, project, min_context_tokens"
+    };
+    let mut sql = format!(
+        "SELECT host_id, source, model, {project_select}, min_context_tokens,
+                SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
+                SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens)
+         FROM usage_bucket_tiers WHERE bucket_start >= ? AND bucket_start < ?"
+    );
+    let mut params: Vec<String> = vec![f.from.to_rfc3339(), f.to.to_rfc3339()];
+    append_common_where(&mut sql, &mut params, f);
+    sql.push_str(" GROUP BY ");
+    sql.push_str(group_by);
+    let wanted = wanted_models(&f.models);
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out = Vec::new();
+    let iter = stmt.query_map(params_from_iter(params.iter()), |r| {
+        let billed_model: String = r.get(2)?;
+        Ok(TokenRow {
+            host_id: r.get(0)?,
+            source: r.get(1)?,
+            model: display_model(&billed_model),
+            billed_model,
+            project: r.get(3)?,
+            min_context_tokens: r.get(4)?,
+            input: r.get(5)?,
+            output: r.get(6)?,
+            cache_read: r.get(7)?,
+            cache_write: r.get(8)?,
+            reasoning: r.get(9)?,
+            total: 0,
+        })
+    })?;
+    for row in iter {
+        let r = row?;
+        if model_matches(&wanted, &r.model) {
+            out.push(r);
+        }
+    }
+    Ok(out)
 }
 
 fn scan_table_grouped_dims(
@@ -285,6 +348,7 @@ fn scan_table_grouped_dims(
             model: display_model(&billed_model),
             billed_model,
             project: r.get(3)?,
+            min_context_tokens: 0,
             input: r.get(4)?,
             output: r.get(5)?,
             cache_read: r.get(6)?,
@@ -316,6 +380,7 @@ fn append_common_where(sql: &mut String, params: &mut Vec<String>, f: &QueryFilt
 struct TimeModelRow {
     bucket_start: String,
     billed_model: String,
+    min_context_tokens: i64,
     input: i64,
     output: i64,
     cache_read: i64,
@@ -360,6 +425,7 @@ fn scan_time_model_table(
         Ok(TimeModelRow {
             bucket_start: r.get(0)?,
             billed_model: r.get(1)?,
+            min_context_tokens: 0,
             input: r.get(2)?,
             output: r.get(3)?,
             cache_read: r.get(4)?,
@@ -474,6 +540,14 @@ fn summary_from_rows(
     let mut hosts = HashSet::new();
     let mut sources = HashSet::new();
     for r in rows {
+        if r.min_context_tokens > 0 {
+            if let Some(dc) =
+                prices.row_cost(&r.billed_model, r.min_context_tokens, token_slice(r))
+            {
+                cost += dc;
+            }
+            continue;
+        }
         tokens.add_row(r);
         hosts.insert(r.host_id.as_str());
         sources.insert(r.source.as_str());
@@ -624,12 +698,74 @@ fn scan_local_daily_time_model(conn: &Connection, f: &QueryFilter) -> Result<Vec
             out.push(TimeModelRow {
                 bucket_start: day,
                 billed_model,
+                min_context_tokens: 0,
                 input,
                 output,
                 cache_read,
                 cache_write,
                 reasoning,
                 total,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn scan_time_tiers(
+    conn: &Connection,
+    f: &QueryFilter,
+    daily: bool,
+    local_tz: bool,
+) -> Result<Vec<TimeModelRow>> {
+    let mut params: Vec<String> = Vec::new();
+    let time_expr = if daily && local_tz {
+        params.push(sqlite_tz_modifier(f.tz_offset_minutes));
+        "date(bucket_start, ?)"
+    } else if daily {
+        "date(bucket_start)"
+    } else {
+        "bucket_start"
+    };
+    let mut sql = format!(
+        "SELECT {time_expr} AS t, model, min_context_tokens,
+                SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
+                SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens)
+         FROM usage_bucket_tiers WHERE bucket_start >= ? AND bucket_start < ?"
+    );
+    params.push(f.from.to_rfc3339());
+    params.push(f.to.to_rfc3339());
+    append_common_where(&mut sql, &mut params, f);
+    sql.push_str(" GROUP BY t, model, min_context_tokens");
+    let wanted = wanted_models(&f.models);
+    let mut stmt = conn.prepare(&sql)?;
+    let mut out = Vec::new();
+    let iter = stmt.query_map(params_from_iter(params.iter()), |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+        ))
+    })?;
+    for row in iter {
+        let (t, billed_model, min_context_tokens, input, output, cache_read, cache_write, reasoning) =
+            row?;
+        let Some(bucket_start) = t else { continue };
+        if wanted.is_none() || model_matches(&wanted, &display_model(&billed_model)) {
+            out.push(TimeModelRow {
+                bucket_start,
+                billed_model,
+                min_context_tokens,
+                input,
+                output,
+                cache_read,
+                cache_write,
+                reasoning,
+                total: 0,
             });
         }
     }
@@ -715,7 +851,7 @@ fn series_with_mode(
     } else {
         0
     };
-    let rows = if step >= 86400 {
+    let mut rows = if step >= 86400 {
         if tz_sec != 0 {
             scan_local_daily_time_model(conn, f)?
         } else {
@@ -731,6 +867,7 @@ fn series_with_mode(
             &f.to.to_rfc3339(),
         )?
     };
+    rows.extend(scan_time_tiers(conn, f, step >= 86400, tz_sec != 0)?);
     let first_bin = (first + tz_sec).div_euclid(step);
     for r in rows {
         let ts = if step >= 86400 {
@@ -745,14 +882,15 @@ fn series_with_mode(
             continue;
         }
         let e = &mut out.points[idx_signed as usize];
-        e.tokens += r.total;
-        e.input += r.input;
-        e.output += r.output;
-        e.cache_read += r.cache_read;
-        e.cache_creation += r.cache_write;
+        if r.min_context_tokens == 0 {
+            e.tokens += r.total;
+            e.input += r.input;
+            e.output += r.output;
+            e.cache_read += r.cache_read;
+            e.cache_creation += r.cache_write;
+        }
         e.cost_usd += prices
-            .lookup(&r.billed_model)
-            .map(|p| p.cost_usd(r.tokens()))
+            .row_cost(&r.billed_model, r.min_context_tokens, r.tokens())
             .unwrap_or(0.0);
     }
     // Empty bins mean no received usage, not evidence of collector uptime.
@@ -815,8 +953,11 @@ struct GroupAcc {
 
 impl GroupAcc {
     fn add(&mut self, r: &TokenRow, cost: f64, track_detail: bool) {
-        self.tokens += r.total;
         self.cost_usd += cost;
+        if r.min_context_tokens > 0 {
+            return;
+        }
+        self.tokens += r.total;
         if track_detail {
             self.input += r.input;
             self.output += r.output;
@@ -873,8 +1014,7 @@ fn group_items<'a>(
     let mut total = 0i64;
     for r in rows {
         let cost = prices
-            .lookup(&r.billed_model)
-            .map(|p| p.cost_usd(token_slice(r)))
+            .row_cost(&r.billed_model, r.min_context_tokens, token_slice(r))
             .unwrap_or(0.0);
         let key = key_of(r);
         let e = if let Some(existing) = map.get_mut(key) {
@@ -883,7 +1023,9 @@ fn group_items<'a>(
             map.entry(key.to_string()).or_default()
         };
         e.add(r, cost, attach_detail);
-        total += r.total;
+        if r.min_context_tokens == 0 {
+            total += r.total;
+        }
     }
     finalize_group(map, total, prices, attach_detail)
 }
@@ -891,12 +1033,12 @@ fn group_items<'a>(
 fn consensus_price(prices: &mut PriceResolver<'_>, billed: &[String]) -> Option<ModelPrice> {
     let mut found: Option<ModelPrice> = None;
     for m in billed {
-        let Some(p) = prices.lookup(m) else {
+        let Some(p) = prices.lookup(m).cloned() else {
             continue;
         };
-        match found {
+        match &found {
             None => found = Some(p),
-            Some(prev) if prev == p => {}
+            Some(prev) if *prev == p => {}
             Some(_) => return None,
         }
     }
@@ -930,10 +1072,11 @@ fn distributions_from_rows(rows: &[TokenRow], prices: &mut PriceResolver<'_>) ->
 
     for r in rows {
         let cost = prices
-            .lookup(&r.billed_model)
-            .map(|p| p.cost_usd(token_slice(r)))
+            .row_cost(&r.billed_model, r.min_context_tokens, token_slice(r))
             .unwrap_or(0.0);
-        total += r.total;
+        if r.min_context_tokens == 0 {
+            total += r.total;
+        }
 
         host_map
             .entry(r.host_id.clone())
@@ -984,18 +1127,34 @@ fn activity_with_prices(
     prices: &mut PriceResolver<'_>,
     f: &QueryFilter,
 ) -> Result<Activity> {
+    let lo = f.from.to_rfc3339();
+    let hi = f.to.to_rfc3339();
     let mut sql = String::from(
         "SELECT CAST(strftime('%w', bucket_start) AS INTEGER) AS dow,
                 CAST(strftime('%H', bucket_start) AS INTEGER) AS hour,
-                model,
+                model, 0 AS min_ctx,
                 SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
                 SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), SUM(total_tokens)
          FROM usage_buckets
          WHERE bucket_start >= ? AND bucket_start < ?",
     );
-    let mut params = vec![f.from.to_rfc3339(), f.to.to_rfc3339()];
+    let mut params = vec![lo.clone(), hi.clone()];
     append_common_where(&mut sql, &mut params, f);
-    sql.push_str(" GROUP BY dow, hour, model");
+    sql.push_str(
+        " GROUP BY dow, hour, model
+         UNION ALL
+         SELECT CAST(strftime('%w', bucket_start) AS INTEGER) AS dow,
+                CAST(strftime('%H', bucket_start) AS INTEGER) AS hour,
+                model, min_context_tokens AS min_ctx,
+                SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
+                SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), 0 AS total_tokens
+         FROM usage_bucket_tiers
+         WHERE bucket_start >= ? AND bucket_start < ?",
+    );
+    params.push(lo);
+    params.push(hi);
+    append_common_where(&mut sql, &mut params, f);
+    sql.push_str(" GROUP BY dow, hour, model, min_context_tokens");
     let wanted = wanted_models(&f.models);
     let mut stmt = conn.prepare(&sql)?;
     let mut cells = vec![(0i64, 0.0f64); 168];
@@ -1004,18 +1163,19 @@ fn activity_with_prices(
             r.get::<_, Option<i64>>(0)?,
             r.get::<_, Option<i64>>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
             TokenSlice {
-                input: r.get(3)?,
-                output: r.get(4)?,
-                cache_read: r.get(5)?,
-                cache_write: r.get(6)?,
-                reasoning: r.get(7)?,
+                input: r.get(4)?,
+                output: r.get(5)?,
+                cache_read: r.get(6)?,
+                cache_write: r.get(7)?,
+                reasoning: r.get(8)?,
             },
-            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
         ))
     })?;
     for row in iter {
-        let (dow, hour, billed_model, slice, total) = row?;
+        let (dow, hour, billed_model, min_ctx, slice, total) = row?;
         let (Some(d), Some(h)) = (dow, hour) else {
             continue;
         };
@@ -1026,12 +1186,12 @@ fn activity_with_prices(
             continue;
         }
         let idx = (d as usize) * 24 + (h as usize);
-        let cost = prices
-            .lookup(&billed_model)
-            .map(|p| p.cost_usd(slice))
+        if min_ctx == 0 {
+            cells[idx].0 += total;
+        }
+        cells[idx].1 += prices
+            .row_cost(&billed_model, min_ctx, slice)
             .unwrap_or(0.0);
-        cells[idx].0 += total;
-        cells[idx].1 += cost;
     }
     Ok(Activity {
         cells: (0..168)
@@ -1086,31 +1246,58 @@ fn calendar_with_prices(
         let local_start_day = local_end_day - Duration::days(days);
         let lo_utc = (day_start(local_start_day) - tz_dur).to_rfc3339();
         let hi_utc = (day_start(local_end_day) - tz_dur).to_rfc3339();
+        let modifier = sqlite_tz_modifier(f.tz_offset_minutes);
         sql = String::from(
-            "SELECT date(bucket_start, ?) AS day, model,
+            "SELECT date(bucket_start, ?) AS day, model, 0 AS min_ctx,
                     SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
                     SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), SUM(total_tokens)
              FROM usage_buckets
              WHERE bucket_start >= ? AND bucket_start < ?",
         );
-        params = vec![sqlite_tz_modifier(f.tz_offset_minutes), lo_utc, hi_utc];
+        params = vec![modifier.clone(), lo_utc.clone(), hi_utc.clone()];
+        append_common_where(&mut sql, &mut params, f);
+        sql.push_str(
+            " GROUP BY day, model
+             UNION ALL
+             SELECT date(bucket_start, ?) AS day, model, min_context_tokens AS min_ctx,
+                    SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
+                    SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), 0 AS total_tokens
+             FROM usage_bucket_tiers
+             WHERE bucket_start >= ? AND bucket_start < ?",
+        );
+        params.extend([modifier, lo_utc, hi_utc]);
+        append_common_where(&mut sql, &mut params, f);
+        sql.push_str(" GROUP BY day, model, min_context_tokens");
     } else {
         let end_day = now
             .date_naive()
             .succ_opt()
             .unwrap_or_else(|| now.date_naive());
         let start_day = end_day - Duration::days(days);
+        let lo_utc = day_start(start_day).to_rfc3339();
+        let hi_utc = day_start(end_day).to_rfc3339();
         sql = String::from(
-            "SELECT day, model,
+            "SELECT day, model, 0 AS min_ctx,
                     SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
                     SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), SUM(total_tokens)
              FROM daily_rollups
              WHERE day >= ? AND day < ?",
         );
         params = vec![start_day.to_string(), end_day.to_string()];
+        append_common_where(&mut sql, &mut params, f);
+        sql.push_str(
+            " GROUP BY day, model
+             UNION ALL
+             SELECT date(bucket_start) AS day, model, min_context_tokens AS min_ctx,
+                    SUM(input_tokens), SUM(output_tokens), SUM(cache_read_input_tokens),
+                    SUM(cache_creation_input_tokens), SUM(reasoning_output_tokens), 0 AS total_tokens
+             FROM usage_bucket_tiers
+             WHERE bucket_start >= ? AND bucket_start < ?",
+        );
+        params.extend([lo_utc, hi_utc]);
+        append_common_where(&mut sql, &mut params, f);
+        sql.push_str(" GROUP BY day, model, min_context_tokens");
     }
-    append_common_where(&mut sql, &mut params, f);
-    sql.push_str(" GROUP BY day, model");
     let wanted = wanted_models(&f.models);
     let mut stmt = conn.prepare(&sql)?;
     let mut by_day: BTreeMap<String, (i64, f64)> = BTreeMap::new();
@@ -1118,34 +1305,38 @@ fn calendar_with_prices(
         Ok((
             r.get::<_, Option<String>>(0)?,
             r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
             TokenSlice {
-                input: r.get(2)?,
-                output: r.get(3)?,
-                cache_read: r.get(4)?,
-                cache_write: r.get(5)?,
-                reasoning: r.get(6)?,
+                input: r.get(3)?,
+                output: r.get(4)?,
+                cache_read: r.get(5)?,
+                cache_write: r.get(6)?,
+                reasoning: r.get(7)?,
             },
-            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
         ))
     })?;
     for row in iter {
-        let (day, billed_model, slice, total) = row?;
+        let (day, billed_model, min_ctx, slice, total) = row?;
         let Some(day) = day else {
             continue;
         };
-        if total <= 0 {
+        if min_ctx == 0 && total <= 0 {
             continue;
         }
         if wanted.is_some() && !model_matches(&wanted, &display_model(&billed_model)) {
             continue;
         }
         let cost = prices
-            .lookup(&billed_model)
-            .map(|p| p.cost_usd(slice))
+            .row_cost(&billed_model, min_ctx, slice)
             .unwrap_or(0.0);
-        let e = by_day.entry(day).or_insert((0, 0.0));
-        e.0 += total;
-        e.1 += cost;
+        if min_ctx == 0 {
+            let e = by_day.entry(day).or_insert((0, 0.0));
+            e.0 += total;
+            e.1 += cost;
+        } else if let Some(e) = by_day.get_mut(&day) {
+            e.1 += cost;
+        }
     }
     Ok(Calendar {
         days: by_day
@@ -1270,6 +1461,9 @@ fn filter_options_from_rows(rows: &[TokenRow], hide_projects: bool) -> FilterOpt
     let mut models = BTreeSet::new();
     let mut projects = BTreeSet::new();
     for r in rows {
+        if r.min_context_tokens > 0 {
+            continue;
+        }
         sources.insert(r.source.clone());
         models.insert(r.model.clone());
         if !hide_projects {
@@ -1484,6 +1678,7 @@ mod tests {
             total_tokens: input + output + cache_read + cache_write,
             account_hash: String::new(),
             account_label: String::new(),
+            context_tiers: Vec::new(),
         }
     }
 
@@ -2076,6 +2271,112 @@ mod tests {
                     .map(|d| d.tokens),
                 Some(1000)
             );
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn context_tiers_apply_consistently_across_all_query_paths() {
+        use ai_usage_protocol::ContextTierTokens;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.sqlite")).unwrap();
+        let prices = book();
+        let astra = prices.lookup("gpt-6.3-astra").unwrap();
+        assert!(
+            !astra.tiers.is_empty(),
+            "embedded snapshot must include gpt-6.3-astra >272k tier"
+        );
+
+        db.with(|c| {
+            // 1 bucket on 2026-01-15 10:00Z with std (<=200k), mid (200k..272k), and long (>272k).
+            // gpt-6.3-astra base: $8/M in, $40/M out, $0.4/M cache_read.
+            // gpt-6.3-astra >272k: $16/M in, $60/M out, $0.8/M cache_read.
+            let mut b = sample_bucket(10, 300_000, 30_000, 1_500_000, 0);
+            b.source = "pi".into();
+            b.model = "gpt-6.3-astra".into();
+            b.context_tiers = vec![
+                ContextTierTokens {
+                    min_context_tokens: 200_000,
+                    input_tokens: 100_000,
+                    output_tokens: 10_000,
+                    cache_read_input_tokens: 500_000,
+                    cache_creation_input_tokens: 0,
+                    reasoning_output_tokens: 0,
+                },
+                ContextTierTokens {
+                    min_context_tokens: 272_000,
+                    input_tokens: 100_000,
+                    output_tokens: 10_000,
+                    cache_read_input_tokens: 500_000,
+                    cache_creation_input_tokens: 0,
+                    reasoning_output_tokens: 0,
+                },
+            ];
+            seed(c, vec![b], vec![]);
+
+            // Expected: $5.40 (flat $4.20 + $1.20 >272k surcharge; 200k band adds $0).
+            let expected = 5.40;
+            let eps = 1e-9;
+
+            let short_f = window();
+            assert!(!short_f.use_rollups());
+            let sum_short = summary(c, &prices, &short_f)?;
+            assert!((sum_short.cost_usd - expected).abs() < eps, "got {}", sum_short.cost_usd);
+            assert_eq!(sum_short.tokens.total, 1_830_000);
+
+            let dist = distributions(c, &prices, &short_f)?;
+            assert!((dist.model[0].cost_usd - expected).abs() < eps);
+            assert!((dist.source[0].cost_usd - expected).abs() < eps);
+            assert!((dist.project[0].cost_usd - expected).abs() < eps);
+            assert!((dist.host[0].cost_usd - expected).abs() < eps);
+
+            let ser_30m = series(c, &prices, &short_f)?;
+            let ser_30m_cost: f64 = ser_30m.points.iter().map(|p| p.cost_usd).sum();
+            assert!((ser_30m_cost - expected).abs() < eps);
+
+            let act = activity(c, &prices, &short_f)?;
+            let act_cost: f64 = act.cells.iter().map(|c| c.cost_usd).sum();
+            assert!((act_cost - expected).abs() < eps);
+
+            // Wide window (>2 days): base uses daily_rollups, tiers read usage_bucket_tiers directly.
+            let mut wide_f = window();
+            wide_f.from = Utc.with_ymd_and_hms(2026, 1, 10, 0, 0, 0).unwrap();
+            wide_f.to = Utc.with_ymd_and_hms(2026, 1, 20, 0, 0, 0).unwrap();
+            assert!(wide_f.use_rollups());
+            assert!((summary(c, &prices, &wide_f)?.cost_usd - expected).abs() < eps);
+
+            let ser_daily_utc_cost: f64 = series_daily(c, &prices, &wide_f)?
+                .points
+                .iter()
+                .map(|p| p.cost_usd)
+                .sum();
+            assert!((ser_daily_utc_cost - expected).abs() < eps);
+
+            let cst_f = wide_f.clone().with_tz_offset(Some(480));
+            let ser_daily_cst_cost: f64 = series_daily(c, &prices, &cst_f)?
+                .points
+                .iter()
+                .map(|p| p.cost_usd)
+                .sum();
+            assert!((ser_daily_cst_cost - expected).abs() < eps);
+
+            let ref_now = Utc.with_ymd_and_hms(2026, 1, 20, 0, 0, 0).unwrap();
+            let mut resolver = PriceResolver::new(&prices);
+            let cal_utc_cost: f64 = calendar_with_prices(c, &mut resolver, &wide_f, 30, ref_now)?
+                .days
+                .iter()
+                .map(|d| d.cost_usd)
+                .sum();
+            assert!((cal_utc_cost - expected).abs() < eps);
+
+            let cal_cst_cost: f64 = calendar_with_prices(c, &mut resolver, &cst_f, 30, ref_now)?
+                .days
+                .iter()
+                .map(|d| d.cost_usd)
+                .sum();
+            assert!((cal_cst_cost - expected).abs() < eps);
+
             Ok(())
         })
         .unwrap();

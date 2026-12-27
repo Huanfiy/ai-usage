@@ -18,7 +18,7 @@
 2. **单文件可解析**：每个 rollout / jsonl 独立出数。禁止为对齐父会话而引入跨文件索引、fingerprint 匹配或禁止增量尾读的第二套解析器。
 3. **边界自洽**：扫根、字段与是否计入由本文给出；新增源的准入见 [architecture.md](architecture.md) 本阶段范围。
 
-`cache_read` 与 `cache_creation` 必须分字段保留。Anthropic `cache_creation` 约基价 1.25×、`cache_read` 约 0.1×，单价差 12.5 倍，折进 `input` 后费用无法回补。Codex 无 `cache_creation`，该字段为 0。`total_tokens` 为五项之和（含 `cache_read` / `cache_creation`）。
+`cache_read` 与 `cache_creation` 必须分字段保留。Anthropic `cache_creation` 约基价 1.25×、`cache_read` 约 0.1×，单价差 12.5 倍，折进 `input` 后费用无法回补。Codex 无 `cache_creation`，该字段为 0。`total_tokens` 为五项之和（含 `cache_read` / `cache_creation`）。单次请求粒度的源（Claude Code / Codex / Pi / Agy / Cursor）在聚合出桶时按 `input + cache_read + cache_creation` 超过固定档线 `200k` / `272k` 附带 `context_tiers` 子集；Grok 仅输出整轮聚合，明确不填 `context_tiers`，避免短请求误判高档导致费用虚高。
 
 桶时间按 UTC 半小时对齐。Claude / Codex / Grok / Pi / Agy 的主机身份由 ingest token 派生，不进入解析维度。Cursor 是账号级源：解析器带上 `account_hash`，ingest 改写为 `acct:<hash>`。
 
