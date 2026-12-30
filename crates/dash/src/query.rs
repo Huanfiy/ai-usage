@@ -1478,6 +1478,171 @@ fn filter_options_from_rows(rows: &[TokenRow], hide_projects: bool) -> FilterOpt
 }
 
 #[derive(Serialize)]
+pub struct PublicSummary {
+    pub from: String,
+    pub to: String,
+    pub tokens: TokenTotals,
+    pub cost_usd: f64,
+    pub cache_savings_usd: f64,
+    pub cost_coverage: f64,
+    pub cache_hit_rate: f64,
+    pub sessions: i64,
+    pub message_count: i64,
+    pub user_message_count: i64,
+    pub duration_seconds: i64,
+    pub active_seconds: i64,
+    pub sources: i64,
+}
+
+impl From<Summary> for PublicSummary {
+    fn from(s: Summary) -> Self {
+        Self {
+            from: s.from,
+            to: s.to,
+            tokens: s.tokens,
+            cost_usd: s.cost_usd,
+            cache_savings_usd: s.cache_savings_usd,
+            cost_coverage: s.cost_coverage,
+            cache_hit_rate: s.cache_hit_rate,
+            sessions: s.sessions,
+            message_count: s.message_count,
+            user_message_count: s.user_message_count,
+            duration_seconds: s.duration_seconds,
+            active_seconds: s.active_seconds,
+            sources: s.sources,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublicDistributions {
+    pub source: Vec<BreakdownItem>,
+    pub model: Vec<BreakdownItem>,
+}
+
+#[derive(Serialize)]
+pub struct PublicFilterOptions {
+    pub sources: Vec<String>,
+    pub models: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PublicDashboardPayload {
+    pub summary: PublicSummary,
+    pub prev_summary: Option<PublicSummary>,
+    pub series: Series,
+    pub distributions: PublicDistributions,
+    pub activity: Activity,
+    pub filters: PublicFilterOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<Calendar>,
+}
+
+pub struct PublicDashboardOpts {
+    pub force_daily: Option<bool>,
+    pub include_calendar: bool,
+    pub calendar_days: i64,
+}
+
+fn public_distributions_from_rows(
+    rows: &[TokenRow],
+    prices: &mut PriceResolver<'_>,
+) -> PublicDistributions {
+    let mut source_map: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut model_map: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut total = 0i64;
+
+    for r in rows {
+        let cost = prices
+            .row_cost(&r.billed_model, r.min_context_tokens, token_slice(r))
+            .unwrap_or(0.0);
+        if r.min_context_tokens == 0 {
+            total += r.total;
+        }
+        source_map
+            .entry(r.source.clone())
+            .or_default()
+            .add(r, cost, false);
+        model_map
+            .entry(r.model.clone())
+            .or_default()
+            .add(r, cost, true);
+    }
+
+    PublicDistributions {
+        source: finalize_group(source_map, total, prices, false),
+        model: finalize_group(model_map, total, prices, true),
+    }
+}
+
+fn public_filter_options_from_rows(rows: &[TokenRow]) -> PublicFilterOptions {
+    let mut sources = BTreeSet::new();
+    let mut models = BTreeSet::new();
+    for r in rows {
+        if r.min_context_tokens > 0 {
+            continue;
+        }
+        sources.insert(r.source.clone());
+        models.insert(r.model.clone());
+    }
+    PublicFilterOptions {
+        sources: sources.into_iter().collect(),
+        models: models.into_iter().collect(),
+    }
+}
+
+/// Public showcase view: strips host/project dimensions and individual sessions,
+/// ignoring any host/project filter input.
+pub fn public_dashboard(
+    conn: &Connection,
+    book: &PriceBook,
+    f: &QueryFilter,
+    opts: PublicDashboardOpts,
+) -> Result<PublicDashboardPayload> {
+    let sanitized = QueryFilter {
+        from: f.from,
+        to: f.to,
+        host_id: None,
+        sources: f.sources.clone(),
+        models: f.models.clone(),
+        projects: Vec::new(),
+        hide_projects: true,
+        tz_offset_minutes: f.tz_offset_minutes,
+    };
+    let mut prices = PriceResolver::new(book);
+    let dims = scan_grouped_dims(conn, &sanitized)?;
+    let sum = PublicSummary::from(summary_from_rows(conn, &dims, &mut prices, &sanitized)?);
+    let dist = public_distributions_from_rows(&dims, &mut prices);
+    let filt = public_filter_options_from_rows(&dims);
+    let prev = prev_window_summary(conn, &mut prices, &sanitized)?.map(PublicSummary::from);
+    let daily = opts
+        .force_daily
+        .unwrap_or_else(|| (sanitized.to - sanitized.from) > Duration::days(14));
+    let ser = series_with_mode(conn, &mut prices, &sanitized, daily)?;
+    let act = activity_with_prices(conn, &mut prices, &sanitized)?;
+    let cal = if opts.include_calendar {
+        Some(calendar_with_prices(
+            conn,
+            &mut prices,
+            &sanitized,
+            opts.calendar_days,
+            Utc::now(),
+        )?)
+    } else {
+        None
+    };
+    Ok(PublicDashboardPayload {
+        summary: sum,
+        prev_summary: prev,
+        series: ser,
+        distributions: dist,
+        activity: act,
+        filters: filt,
+        calendar: cal,
+    })
+}
+
+#[derive(Serialize)]
 pub struct DashboardPayload {
     pub summary: Summary,
     pub prev_summary: Option<Summary>,

@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/ingest", post(ingest))
+        .route("/v1/public/dashboard", get(public_dashboard))
         .route("/v1/dashboard", get(dashboard))
         .route("/v1/calendar", get(calendar))
         .route("/v1/summary", get(summary))
@@ -176,6 +177,43 @@ where
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicQuery {
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    source: Option<String>,
+    model: Option<String>,
+    daily: Option<bool>,
+    calendar: Option<bool>,
+    days: Option<i64>,
+    tz_offset: Option<i32>,
+}
+
+async fn public_dashboard(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PublicQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !st.config.public_enabled {
+        require_ui(&st, &headers)?;
+    }
+    let f = QueryFilter::from_params(q.from, q.to, None, q.source, q.model, None, true)
+        .with_tz_offset(q.tz_offset);
+    let opts = query::PublicDashboardOpts {
+        force_daily: q.daily,
+        include_calendar: q.calendar.unwrap_or(true),
+        calendar_days: q.days.unwrap_or(365),
+    };
+    let db = st.db.clone();
+    let pricing = st.pricing.clone();
+    let out = run_blocking(move || {
+        let book = pricing.read().expect("pricing lock");
+        db.with(|c| query::public_dashboard(c, &book, &f, opts))
+    })
+    .await?;
+    Ok(Json(serde_json::to_value(out).unwrap()))
 }
 
 async fn dashboard(
@@ -1209,5 +1247,128 @@ mod tests {
         assert_eq!(body["activity"]["cells"].as_array().unwrap().len(), 168);
         assert!(body["prev_summary"].is_object());
         assert!(body["calendar"]["days"].is_array());
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_strips_sensitive_fields_and_ignores_host_project_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("t.sqlite")).unwrap();
+        let bucket_time = chrono::DateTime::parse_from_rfc3339("2026-01-15T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let req = IngestRequest {
+            schema_version: 1,
+            hostname: Some("secret-host".into()),
+            agent_version: Some("0.10.0".into()),
+            timezone: Some("+08:00".into()),
+            buckets: vec![ai_usage_protocol::UsageBucket {
+                source: "codex".into(),
+                model: "gpt-5.4".into(),
+                project: "secret-project".into(),
+                bucket_start: bucket_time,
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_input_tokens: 200,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 100,
+                total_tokens: 1800,
+                account_hash: String::new(),
+                account_label: String::new(),
+                context_tiers: Vec::new(),
+            }],
+            sessions: vec![ai_usage_protocol::UsageSession {
+                source: "codex".into(),
+                project: "secret-project".into(),
+                session_hash: "sess_secret_123".into(),
+                first_message_at: bucket_time,
+                last_message_at: bucket_time,
+                duration_seconds: 120,
+                active_seconds: 45,
+                message_count: 10,
+                user_message_count: 4,
+                input_tokens: 1000,
+                output_tokens: 500,
+                cache_read_input_tokens: 200,
+                cache_creation_input_tokens: 0,
+                reasoning_output_tokens: 100,
+                total_tokens: 1800,
+            }],
+            cursor_accounts: Vec::new(),
+        };
+        db.with(|c| {
+            crate::ingest::ingest(c, "host_secret_1", "secret-host", Some("0.10.0"), Some("+08:00"), req)
+        })
+        .unwrap();
+
+        let state = AppState {
+            db: Arc::new(db),
+            pricing: Arc::new(RwLock::new(PriceBook::load(dir.path(), None).unwrap())),
+            config: DashConfig::default(),
+            join_hits: Arc::new(Mutex::new(Vec::new())),
+            data_dir: Arc::new(dir.path().to_path_buf()),
+            pricing_override: None,
+            pricing_busy: Arc::new(AtomicBool::new(false)),
+        };
+        let app = router(state);
+
+        // Even when host/project filters are supplied, public endpoint ignores them and leaks nothing.
+        let (status, body) = get_json(
+            app,
+            "/v1/public/dashboard?from=2026-01-01T00:00:00Z&to=2026-01-31T00:00:00Z&host=other&project=other",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["summary"]["tokens"]["total"], 1800);
+        assert_eq!(body["summary"]["sessions"], 1);
+        assert!(body["summary"].get("hosts").is_none());
+        assert!(body["prev_summary"].get("hosts").is_none());
+        assert!(body.get("hosts").is_none());
+        assert!(body.get("sessions").is_none());
+        assert!(body["distributions"].get("host").is_none());
+        assert!(body["distributions"].get("project").is_none());
+        assert!(body["filters"].get("projects").is_none());
+        assert_eq!(body["distributions"]["source"][0]["key"], "codex");
+        assert_eq!(body["distributions"]["model"][0]["key"], "gpt-5.4");
+        assert_eq!(body["filters"]["sources"], json!(["codex"]));
+        assert_eq!(body["filters"]["models"], json!(["gpt-5.4"]));
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(!serialized.contains("secret-host"));
+        assert!(!serialized.contains("secret-project"));
+        assert!(!serialized.contains("host_secret_1"));
+        assert!(!serialized.contains("sess_secret_123"));
+    }
+
+    #[tokio::test]
+    async fn public_dashboard_respects_ui_token_and_public_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("t.sqlite")).unwrap());
+        let pricing = Arc::new(RwLock::new(PriceBook::load(dir.path(), None).unwrap()));
+
+        let make_app = |public_enabled: bool| {
+            let mut cfg = DashConfig::default();
+            cfg.ui_token = "top-secret".into();
+            cfg.public_enabled = public_enabled;
+            router(AppState {
+                db: db.clone(),
+                pricing: pricing.clone(),
+                config: cfg,
+                join_hits: Arc::new(Mutex::new(Vec::new())),
+                data_dir: Arc::new(dir.path().to_path_buf()),
+                pricing_override: None,
+                pricing_busy: Arc::new(AtomicBool::new(false)),
+            })
+        };
+
+        // Default (public_enabled = false): still gated by ui_token.
+        let (st, _) = get_json(make_app(false), "/v1/public/dashboard").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // Opt-in (public_enabled = true): public route is open, private routes stay gated.
+        let (st, _) = get_json(make_app(true), "/v1/public/dashboard").await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = get_json(make_app(true), "/v1/dashboard").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, _) = get_json(make_app(true), "/v1/hosts").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
     }
 }

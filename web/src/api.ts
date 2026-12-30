@@ -16,13 +16,15 @@ export type Summary = {
   cost_coverage: number
   cache_hit_rate: number
   sessions: number
-  hosts: number
+  hosts?: number
   sources: number
   message_count: number
   user_message_count: number
   duration_seconds: number
   active_seconds: number
 }
+
+export type PublicSummary = Omit<Summary, 'hosts'>
 
 export type SeriesPoint = {
   t: string
@@ -69,6 +71,11 @@ export type Distributions = {
   project: BreakdownItem[]
 }
 
+export type PublicDistributions = {
+  source: BreakdownItem[]
+  model: BreakdownItem[]
+}
+
 export type ActivityCell = { dow: number; hour: number; tokens: number; cost_usd: number }
 export type Activity = { cells: ActivityCell[] }
 
@@ -76,6 +83,7 @@ export type CalendarDay = { day: string; tokens: number; cost_usd: number }
 export type Calendar = { days: CalendarDay[] }
 
 export type FilterOptions = { sources: string[]; models: string[]; projects: string[] }
+export type PublicFilterOptions = { sources: string[]; models: string[] }
 
 export type DashboardResponse = {
   summary: Summary
@@ -86,6 +94,16 @@ export type DashboardResponse = {
   sessions: SessionRow[]
   hosts: HostRow[]
   filters: FilterOptions
+  calendar?: Calendar | null
+}
+
+export type PublicDashboardResponse = {
+  summary: PublicSummary
+  prev_summary?: PublicSummary | null
+  series: UsageSeries
+  distributions: PublicDistributions
+  activity: Activity
+  filters: PublicFilterOptions
   calendar?: Calendar | null
 }
 
@@ -146,6 +164,14 @@ export type Query = {
   model?: string
   project?: string
   hide_projects?: boolean
+  tz_offset?: number
+}
+
+export type PublicQuery = {
+  from: string
+  to: string
+  source?: string
+  model?: string
   tz_offset?: number
 }
 
@@ -219,6 +245,19 @@ export const api = {
         qs({
           ...q,
           limit: opts?.limit ?? 200,
+          calendar: opts?.calendar === false ? 'false' : undefined,
+          days: opts?.days,
+        }),
+      opts?.signal,
+    ),
+  publicDashboard: (
+    q: PublicQuery,
+    opts?: { signal?: AbortSignal; calendar?: boolean; days?: number },
+  ) =>
+    get<PublicDashboardResponse>(
+      '/v1/public/dashboard' +
+        qs({
+          ...q,
           calendar: opts?.calendar === false ? 'false' : undefined,
           days: opts?.days,
         }),

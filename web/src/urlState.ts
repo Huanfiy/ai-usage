@@ -18,16 +18,19 @@ export type DashboardUrlState = {
 }
 
 const URL_KEYS = ['range', 'from', 'to', 'host', 'source', 'model', 'project', 'metric'] as const
+const PUBLIC_URL_KEYS = ['range', 'from', 'to', 'source', 'model', 'metric'] as const
 
-export function hasUrlDashboardParams(search: string): boolean {
+export function hasUrlDashboardParams(search: string, opts?: { publicMode?: boolean }): boolean {
   const p = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
-  return URL_KEYS.some((k) => p.has(k))
+  const keys = opts?.publicMode ? PUBLIC_URL_KEYS : URL_KEYS
+  return keys.some((k) => p.has(k))
 }
 
 export function parseUrlState(
   search: string,
   now = new Date(),
   offsetMin?: number,
+  opts?: { publicMode?: boolean },
 ): DashboardUrlState {
   const p = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search)
   const out: DashboardUrlState = {}
@@ -51,14 +54,16 @@ export function parseUrlState(
     }
   }
 
-  const host = p.get('host')?.trim()
-  if (host) out.host = host
+  if (!opts?.publicMode) {
+    const host = p.get('host')?.trim()
+    if (host) out.host = host
+    const project = p.get('project')?.trim()
+    if (project) out.project = project
+  }
   const source = p.get('source')?.trim()
   if (source) out.source = source
   const model = p.get('model')?.trim()
   if (model) out.model = model
-  const project = p.get('project')?.trim()
-  if (project) out.project = project
 
   const metric = p.get('metric')
   if (metric === 'cost' || metric === 'tokens') out.metric = metric

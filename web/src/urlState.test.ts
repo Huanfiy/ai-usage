@@ -64,4 +64,21 @@ describe('urlState', () => {
     assert.equal(hasUrlDashboardParams('?source=codex'), true)
     assert.equal(hasUrlDashboardParams('?range=30d'), true)
   })
+
+  it('ignores host and project params in public mode', () => {
+    assert.equal(hasUrlDashboardParams('?host=workpc&project=secret', { publicMode: true }), false)
+    assert.equal(hasUrlDashboardParams('?range=today&host=workpc', { publicMode: true }), true)
+    const s = parseUrlState(
+      '?range=today&host=workpc&project=secret&source=codex&model=gpt-5.4&metric=cost',
+      now,
+      cst,
+      { publicMode: true },
+    )
+    assert.equal(s.range?.preset, 'today')
+    assert.equal(s.host, undefined)
+    assert.equal(s.project, undefined)
+    assert.equal(s.source, 'codex')
+    assert.equal(s.model, 'gpt-5.4')
+    assert.equal(s.metric, 'cost')
+  })
 })

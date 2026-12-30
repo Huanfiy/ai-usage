@@ -67,6 +67,17 @@ button:disabled { cursor: not-allowed; }
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+.public-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg-elev);
+  color: var(--muted);
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+}
 .health-pill:hover {
   color: var(--text);
   border-color: #3d4b5e;

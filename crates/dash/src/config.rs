@@ -17,6 +17,9 @@ pub struct DashConfig {
     /// Cursor 账号快照超过该天数未更新则在 UI 自动折叠到「已归档」。
     #[serde(default = "default_cursor_stale_days")]
     pub cursor_stale_days: u32,
+    /// 设了 `ui_token` 时，是否放行 `/v1/public/dashboard` 免鉴权对外公开非敏感聚合数据。
+    #[serde(default)]
+    pub public_enabled: bool,
 }
 
 fn default_bind() -> String {
@@ -34,6 +37,7 @@ impl Default for DashConfig {
             ui_token: String::new(),
             hide_projects: false,
             cursor_stale_days: default_cursor_stale_days(),
+            public_enabled: false,
         }
     }
 }

@@ -178,6 +178,7 @@ flowchart TB
 | ingest | 每机一把 Bearer token，可吊销；吊销后该主机无法再报。已吊销的主机可删除其用量 |
 | join | agent 申请、人在看板批准、agent 领取；领取密钥绑定申请方。申请限流、10 分钟过期 |
 | UI / 查询 | 回环默认开放；非回环须 `ui_token` 或反向代理 TLS |
+| 公开展示页 | `/public` 与 `/v1/public/dashboard` 仅返回脱敏聚合数据（不含主机、项目与会话明细），忽略 `host`/`project` 过滤；启用 `ui_token` 时须在 `dash.toml` 显式设 `public_enabled = true` 才免鉴权，反向代理按路径放行即可 |
 | agent 面板 | 只绑回环；Cursor 额外 JWT 只存在该机数据目录，不上报看板 |
 
 ## 本阶段范围

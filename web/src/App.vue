@@ -45,13 +45,14 @@ import {
 } from './timeRange'
 import { buildUrlSearch, hasUrlDashboardParams, parseUrlState } from './urlState'
 
-type Page = 'dash' | 'cursor' | 'settings'
+type Page = 'dash' | 'public' | 'cursor' | 'settings'
 const POLL_MS = 30_000
 const HIDE_KEY = 'ai-usage.hideProjects'
 const METRIC_KEY = 'ai-usage.metric'
 
 function pageFromPath(path = location.pathname): Page {
   const p = path.replace(/\/+$/, '')
+  if (p === '/public' || p.endsWith('/public')) return 'public'
   if (p.endsWith('/settings')) return 'settings'
   if (p.endsWith('/cursor')) return 'cursor'
   return 'dash'
@@ -82,23 +83,28 @@ function readMetric(): Metric {
 }
 
 const page = ref<Page>(pageFromPath())
+const isPublic = computed(() => page.value === 'public')
+const isDashView = computed(() => page.value === 'dash' || page.value === 'public')
 const hideProjects = ref(readHide())
 const displayTz = ref<DisplayTz>(readTz())
 const tzOffset = computed(() => tzOffsetMinutes(displayTz.value))
 
 // Shared URLs with query params restore deterministically with canonical defaults
 // (`7d` / `tokens`) rather than mixing in the recipient's localStorage preferences.
-const initialHasUrl = hasUrlDashboardParams(location.search)
-const initialUrl = parseUrlState(location.search, new Date(), tzOffset.value)
+const initialIsPublic = page.value === 'public'
+const initialHasUrl = hasUrlDashboardParams(location.search, { publicMode: initialIsPublic })
+const initialUrl = parseUrlState(location.search, new Date(), tzOffset.value, {
+  publicMode: initialIsPublic,
+})
 const applied = ref<AppliedRange>(
   initialHasUrl
     ? (initialUrl.range ?? defaultRange(new Date(), tzOffset.value))
     : loadStoredRange(new Date(), tzOffset.value),
 )
-const host = ref(initialUrl.host ?? 'all')
+const host = ref(initialIsPublic ? 'all' : (initialUrl.host ?? 'all'))
 const source = ref(initialUrl.source ?? '')
 const model = ref(initialUrl.model ?? '')
-const project = ref(hideProjects.value ? '' : (initialUrl.project ?? ''))
+const project = ref(initialIsPublic || hideProjects.value ? '' : (initialUrl.project ?? ''))
 const metric = ref<Metric>(initialHasUrl ? (initialUrl.metric ?? 'tokens') : readMetric())
 
 const err = ref('')
@@ -130,17 +136,20 @@ const rangeLabel = computed(() =>
 // Polling must not reset a zoomed chart; only explicit range/filter changes do.
 const trendViewKey = computed(() =>
   JSON.stringify([
+    isPublic.value ? 'pub' : 'priv',
     applied.value,
-    host.value,
+    isPublic.value ? 'all' : host.value,
     source.value,
     model.value,
-    project.value,
-    hideProjects.value,
+    isPublic.value ? '' : project.value,
+    isPublic.value ? true : hideProjects.value,
   ]),
 )
 
-const hasActiveFilters = computed(
-  () => host.value !== 'all' || !!source.value || !!model.value || (!hideProjects.value && !!project.value),
+const hasActiveFilters = computed(() =>
+  isPublic.value
+    ? !!source.value || !!model.value
+    : host.value !== 'all' || !!source.value || !!model.value || (!hideProjects.value && !!project.value),
 )
 
 // Build a fresh query per request so silent 30s polling always advances `to` to real `now`.
@@ -158,6 +167,17 @@ function buildQuery(now = new Date()) {
   }
 }
 
+function buildPublicQuery(now = new Date()) {
+  const range = liveRange(applied.value, now, tzOffset.value)
+  return {
+    from: range.from.toISOString(),
+    to: range.to.toISOString(),
+    source: source.value || undefined,
+    model: model.value || undefined,
+    tz_offset: tzOffset.value,
+  }
+}
+
 function currentExportTag(): string {
   const r = applied.value
   return r.preset === 'custom'
@@ -167,14 +187,17 @@ function currentExportTag(): string {
 
 // Calendar covers 365 days and depends only on timezone + filters, never on the selected range.
 const calendarKey = computed(() =>
-  [
-    host.value,
-    source.value,
-    model.value,
-    hideProjects.value ? '' : project.value,
-    hideProjects.value ? '1' : '0',
-    displayTz.value,
-  ].join('|'),
+  isPublic.value
+    ? ['pub', source.value, model.value, displayTz.value].join('|')
+    : [
+        'priv',
+        host.value,
+        source.value,
+        model.value,
+        hideProjects.value ? '' : project.value,
+        hideProjects.value ? '1' : '0',
+        displayTz.value,
+      ].join('|'),
 )
 
 // Stable SWR cache key: sliding presets reuse cached results immediately on switch.
@@ -315,12 +338,39 @@ async function refresh(opts?: { silent?: boolean; bypassCache?: boolean }) {
     (silent && Date.now() - calCached.fetchedAt >= CALENDAR_REFRESH_MS)
 
   try {
-    const q = buildQuery(new Date())
-    const data = await api.dashboard(q, {
-      signal: controller.signal,
-      calendar: needCalendar,
-      limit: 200,
-    })
+    let data: DashboardResponse
+    if (isPublic.value) {
+      const pub = await api.publicDashboard(buildPublicQuery(new Date()), {
+        signal: controller.signal,
+        calendar: needCalendar,
+      })
+      data = {
+        summary: pub.summary,
+        prev_summary: pub.prev_summary,
+        series: pub.series,
+        distributions: {
+          host: [],
+          project: [],
+          source: pub.distributions.source,
+          model: pub.distributions.model,
+        },
+        activity: pub.activity,
+        sessions: [],
+        hosts: [],
+        filters: {
+          sources: pub.filters.sources,
+          models: pub.filters.models,
+          projects: [],
+        },
+        calendar: pub.calendar,
+      }
+    } else {
+      data = await api.dashboard(buildQuery(new Date()), {
+        signal: controller.signal,
+        calendar: needCalendar,
+        limit: 200,
+      })
+    }
     if (my !== refreshSeq) return
     const merged = applyDashboard(data, tag, cKey)
     putCache(key, { data: merged, tag })
@@ -339,7 +389,7 @@ async function refresh(opts?: { silent?: boolean; bypassCache?: boolean }) {
 }
 
 function poll() {
-  if (page.value !== 'dash' || document.hidden) return
+  if (!isDashView.value || document.hidden) return
   void refresh({ silent: true })
 }
 
@@ -358,6 +408,7 @@ function drillToDay(ymd: string) {
 }
 
 function toggleFilter(kind: 'host' | 'source' | 'model' | 'project', value: string) {
+  if (isPublic.value && (kind === 'host' || kind === 'project')) return
   if (kind === 'host') {
     host.value = host.value === value ? 'all' : value
   } else if (kind === 'source') {
@@ -379,19 +430,20 @@ function clearFilters() {
 let restoringPop = false
 
 function syncUrl(mode: 'push' | 'replace' = 'push') {
-  if (page.value !== 'dash' || restoringPop) return
+  if (!isDashView.value || restoringPop) return
+  const pub = isPublic.value
   const search = buildUrlSearch(
     {
       applied: applied.value,
-      host: host.value,
+      host: pub ? 'all' : host.value,
       source: source.value,
       model: model.value,
-      project: hideProjects.value ? '' : project.value,
+      project: pub || hideProjects.value ? '' : project.value,
       metric: metric.value,
     },
     tzOffset.value,
   )
-  const target = `/${search}`
+  const target = `${pub ? '/public' : '/'}${search}`
   if (location.pathname + location.search !== target) {
     if (mode === 'push') history.pushState({}, '', target)
     else history.replaceState({}, '', target)
@@ -399,21 +451,27 @@ function syncUrl(mode: 'push' | 'replace' = 'push') {
 }
 
 function go(next: Page) {
+  const pub = next === 'public'
   const search =
-    next === 'dash'
+    next === 'dash' || pub
       ? buildUrlSearch(
           {
             applied: applied.value,
-            host: host.value,
+            host: pub ? 'all' : host.value,
             source: source.value,
             model: model.value,
-            project: hideProjects.value ? '' : project.value,
+            project: pub || hideProjects.value ? '' : project.value,
             metric: metric.value,
           },
           tzOffset.value,
         )
       : ''
-  const path = next === 'settings' ? '/settings' : next === 'cursor' ? '/cursor' : `/${search}`
+  const path =
+    next === 'settings'
+      ? '/settings'
+      : next === 'cursor'
+        ? '/cursor'
+        : `${pub ? '/public' : '/'}${search}`
   if (location.pathname + location.search !== path) history.pushState({}, '', path)
   page.value = next
 }
@@ -422,14 +480,17 @@ function onPop() {
   restoringPop = true
   try {
     page.value = pageFromPath()
-    if (page.value === 'dash') {
-      const parsed = parseUrlState(location.search, new Date(), tzOffset.value)
+    if (isDashView.value) {
+      const pub = isPublic.value
+      const parsed = parseUrlState(location.search, new Date(), tzOffset.value, {
+        publicMode: pub,
+      })
       applied.value = parsed.range ?? defaultRange(new Date(), tzOffset.value)
       saveStoredRange(applied.value, tzOffset.value)
-      host.value = parsed.host ?? 'all'
+      host.value = pub ? 'all' : (parsed.host ?? 'all')
       source.value = parsed.source ?? ''
       model.value = parsed.model ?? ''
-      project.value = hideProjects.value ? '' : (parsed.project ?? '')
+      project.value = pub || hideProjects.value ? '' : (parsed.project ?? '')
       metric.value = parsed.metric ?? 'tokens'
     }
   } finally {
@@ -493,16 +554,21 @@ watch([applied, host, source, model, project, hideProjects], () => {
   void refresh()
 })
 
-watch(page, (p) => {
-  if (p === 'dash') {
-    syncUrl('replace')
-    poll()
-  }
-})
+watch(
+  page,
+  (p) => {
+    document.title = p === 'public' ? 'AI Usage · 公开概览' : 'AI Usage'
+    if (p === 'dash' || p === 'public') {
+      syncUrl('replace')
+      void refresh()
+    }
+  },
+)
 
 let pollTimer: ReturnType<typeof setInterval> | undefined
 
 onMounted(() => {
+  document.title = isPublic.value ? 'AI Usage · 公开概览' : 'AI Usage'
   window.addEventListener('popstate', onPop)
   document.addEventListener('visibilitychange', onVisibility)
   document.addEventListener('pointerdown', onDocPointer)
@@ -524,40 +590,62 @@ onUnmounted(() => {
     <header class="top">
       <div class="brand">
         <h1>AI <span>Usage</span></h1>
-        <p>本地解析 · 多主机聚合 · 费用为估算非账单</p>
+        <p v-if="isPublic">AI 用量公开概览 · 费用为估算非账单</p>
+        <p v-else>本地解析 · 多主机聚合 · 费用为估算非账单</p>
       </div>
       <div class="top-right">
-        <div v-if="machineHosts.length > 0" ref="healthWrap" class="health-wrap">
-          <button
-            type="button"
-            class="health-pill"
-            :aria-expanded="healthOpen"
-            @click="healthOpen = !healthOpen"
-          >
-            <i class="status-dot" />
-            <span>{{ machineHosts.length }} 台终端 · 最近上报 {{ latestHostAge }}</span>
-          </button>
-          <div v-if="healthOpen" class="health-pop" role="dialog" aria-label="终端最近上报">
-            <p class="health-title">终端最近上报（无新用量时不发请求）</p>
-            <div v-for="h in machineHosts" :key="h.host_id" class="health-row">
+        <template v-if="isPublic">
+          <span class="public-badge"><i class="status-dot" />公开视图</span>
+          <div class="metric-seg" role="radiogroup" aria-label="显示时区">
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="displayTz === 'CST'"
+              :class="{ active: displayTz === 'CST' }"
+              @click="displayTz = 'CST'"
+            >CST</button>
+            <button
+              type="button"
+              role="radio"
+              :aria-checked="displayTz === 'UTC'"
+              :class="{ active: displayTz === 'UTC' }"
+              @click="displayTz = 'UTC'"
+            >UTC</button>
+          </div>
+        </template>
+        <template v-else>
+          <div v-if="machineHosts.length > 0" ref="healthWrap" class="health-wrap">
+            <button
+              type="button"
+              class="health-pill"
+              :aria-expanded="healthOpen"
+              @click="healthOpen = !healthOpen"
+            >
               <i class="status-dot" />
-              <span class="health-name" :title="h.hostname">{{ h.hostname }}</span>
-              <span v-if="h.agent_version" class="health-ver">v{{ h.agent_version }}</span>
-              <span class="health-age">{{ h.age }}</span>
+              <span>{{ machineHosts.length }} 台终端 · 最近上报 {{ latestHostAge }}</span>
+            </button>
+            <div v-if="healthOpen" class="health-pop" role="dialog" aria-label="终端最近上报">
+              <p class="health-title">终端最近上报（无新用量时不发请求）</p>
+              <div v-for="h in machineHosts" :key="h.host_id" class="health-row">
+                <i class="status-dot" />
+                <span class="health-name" :title="h.hostname">{{ h.hostname }}</span>
+                <span v-if="h.agent_version" class="health-ver">v{{ h.agent_version }}</span>
+                <span class="health-age">{{ h.age }}</span>
+              </div>
             </div>
           </div>
-        </div>
-        <nav class="nav" aria-label="页面">
-          <a href="/" :class="{ active: page === 'dash' }" @click.prevent="go('dash')">看板</a>
-          <a href="/cursor" :class="{ active: page === 'cursor' }" @click.prevent="go('cursor')">Cursor</a>
-          <a href="/settings" :class="{ active: page === 'settings' }" @click.prevent="go('settings')">设置</a>
-        </nav>
+          <nav class="nav" aria-label="页面">
+            <a href="/" :class="{ active: page === 'dash' }" @click.prevent="go('dash')">看板</a>
+            <a href="/cursor" :class="{ active: page === 'cursor' }" @click.prevent="go('cursor')">Cursor</a>
+            <a href="/settings" :class="{ active: page === 'settings' }" @click.prevent="go('settings')">设置</a>
+          </nav>
+        </template>
       </div>
     </header>
 
     <p v-if="err" class="err">{{ err }}</p>
 
-    <template v-if="page === 'dash'">
+    <template v-if="isDashView">
       <div class="toolbar">
         <TimeRangeBar :applied="applied" :offset-min="tzOffset" @apply="onRangeApply" />
         <div class="filter-pills">
@@ -589,12 +677,12 @@ onUnmounted(() => {
               <path d="M8 2.5v1.5M8 12v1.5M2.5 8h1.5M12 8h1.5" />
             </svg>
           </FilterPill>
-          <FilterPill v-if="!hideProjects" v-model="project" label="项目" :options="projectOpts">
+          <FilterPill v-if="!isPublic && !hideProjects" v-model="project" label="项目" :options="projectOpts">
             <svg viewBox="0 0 16 16">
               <path d="M2.5 5.2V12a1.2 1.2 0 0 0 1.2 1.2h8.6A1.2 1.2 0 0 0 13.5 12V6.2A1.2 1.2 0 0 0 12.3 5H8L6.6 3.6H3.7A1.2 1.2 0 0 0 2.5 4.8V5.2z" />
             </svg>
           </FilterPill>
-          <FilterPill v-model="host" label="终端" all-value="all" :options="hostOpts">
+          <FilterPill v-if="!isPublic" v-model="host" label="终端" all-value="all" :options="hostOpts">
             <svg viewBox="0 0 16 16">
               <rect x="2.5" y="3" width="11" height="8" rx="1.2" />
               <path d="M6 13.2h4M8 11v2.2" />
@@ -607,7 +695,7 @@ onUnmounted(() => {
             title="清除所有筛选条件"
             @click="clearFilters"
           >清除</button>
-          <div ref="exportWrap" class="export-wrap">
+          <div v-if="!isPublic" ref="exportWrap" class="export-wrap">
             <button
               type="button"
               class="chip export-btn"
@@ -656,7 +744,7 @@ onUnmounted(() => {
           @select="toggleFilter('model', $event)"
         />
         <RankedBarCard
-          v-if="!hideProjects"
+          v-if="!isPublic && !hideProjects"
           title="项目分布"
           :items="distributions.project"
           :metric="metric"
@@ -671,6 +759,7 @@ onUnmounted(() => {
           @select="toggleFilter('source', $event)"
         />
         <DonutCard
+          v-if="!isPublic"
           title="终端分布"
           :items="distributions.host"
           :metric="metric"
@@ -681,6 +770,7 @@ onUnmounted(() => {
       </section>
 
       <SessionList
+        v-if="!isPublic"
         :sessions="sessions"
         :tz="displayTz"
         :host-labels="hostLabels"

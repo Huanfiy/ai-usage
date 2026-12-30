@@ -55,7 +55,7 @@ install -m755 "ai-usage-${VER}-x86_64-unknown-linux-musl"/ai-usage-{agent,dash} 
 
 **自身文件**：只走 XDG（`~/.config/ai-usage`、`~/.local/share/ai-usage`），可用 `--config` / `--data-dir` 改。不写 `~/.claude`、`~/.codex` 等工具目录。
 
-**看板暴露**：默认绑回环 `127.0.0.1:3847`。绑非回环须设 `ui_token`，或加 `--behind-proxy`。
+**看板暴露**：默认绑回环 `127.0.0.1:3847`。绑非回环须设 `ui_token`，或加 `--behind-proxy`。内置 `/public` 对外只读展示页（对应 `/v1/public/dashboard`），仅返回 KPI、趋势、分时/日历热力图及模型与工具分布，不含主机、项目与会话明细；配置了 `ui_token` 时须在 `dash.toml` 显式设 `public_enabled = true` 才放行，反向代理按路径鉴权时仅放行 `/public`、`/v1/public/dashboard`、`/assets/` 与 `/favicon.svg` 即可。
 
 **费用**：查询时用构建期嵌入的 LiteLLM 价目快照（MIT）。快照随代码入库，`./run.sh build musl` 发版前自动刷新（也可直接运行 `scripts/update-pricing-snapshot.py`），看板运行不依赖外网。设置页点击「更新价目表」，由当前浏览器下载并上传到看板，看板主机无需访问外网。浏览器也不能访问上游时，可用「导入文件」上传已有的价目 JSON。两种方式都立即生效，无需重启。命令行仍可用 `ai-usage-dash pricing update` 从运行命令的主机下载，或用 `ai-usage-dash pricing import <file>` 导入文件。未知模型计入 token、排除出费用，并以 coverage 给出覆盖比例。细节见 [docs/design/architecture.md](docs/design/architecture.md)。
 
