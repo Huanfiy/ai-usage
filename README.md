@@ -5,6 +5,9 @@
 [![CI](https://github.com/Huanfiy/ai-usage/actions/workflows/ci.yml/badge.svg)](https://github.com/Huanfiy/ai-usage/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Huanfiy/ai-usage)](https://github.com/Huanfiy/ai-usage/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Live Demo](https://img.shields.io/badge/demo-live-2ea44f)](https://usage.huanfly.com/public?range=today)
+
+[在线预览（免认证只读看板）](https://usage.huanfly.com/public?range=today)
 
 ![看板：用量、费用估算、趋势、活跃热力图与多维分布](docs/assets/dashboard.png)
 
